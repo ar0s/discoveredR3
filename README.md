@@ -26,6 +26,7 @@ python3 -m unittest discover -s tests -t .          # run the tests
 | `--out-dir` | `output` | Where the HTML files go |
 | `--stale-days N` | 7 | Rule (c) applies after **more than** N days without change |
 | `--grace-days N` | 1 | Rules (a)/(b) apply after **more than** N days waiting |
+| `--page-size N` | 25 | Rows per page in each table; `0` turns paging off |
 
 ## What counts as stuck
 
@@ -51,8 +52,12 @@ python3 -m unittest discover -s tests -t .          # run the tests
   the last word of *Candidate Name*.
 * **Sortable columns:** click a heading to sort that table, and click again to
   reverse. *Days stuck* sorts as a number, and *Unknown* always goes to the bottom.
-  *Why stuck* groups rows by reason. Ties keep the name order. The pages work
-  without JavaScript too, and then show the default name order.
+  *Why stuck* groups rows by reason. Ties keep the name order.
+* **Paging:** tables longer than 25 rows get First / Previous / Next / Last buttons
+  and "Page X of N · rows a–b of total". Sorting always orders the whole list, and
+  page X shows the Xth slice of that order. Changing the sort keeps you on page X,
+  which then shows the Xth page of the newly sorted list. Printing shows every row.
+  Without JavaScript, every row shows in name order.
 
 ## How the messy data is handled
 
@@ -103,10 +108,9 @@ Exit code **0** means the reports were written.
 
 **Size.** The whole file is held in memory, and time grows in proportion to its
 size. On the test machine, 10,000 rows took 0.7 s and 36 MB; 100,000 rows took
-5 s and 210 MB. In the browser, a manager page with about 650 rows sorts in about
-70 ms per click. A single manager with 12,000 stuck rows still works but takes about
-1 s per sort and to open, almost all of it the browser laying out the table. If
-pages that big become normal, the next step would be splitting or paging them.
+5 s and 210 MB. In the browser, paging means only 25 rows are laid out at a time,
+so even a single manager with 12,000 stuck rows sorts in about 0.1 s per click.
+The page file itself grows with the data, about 0.4 KB per row.
 
 **Old output files** are not removed. If a manager disappears from the data, their
 old page stays in the output folder, so clear the folder between runs.
@@ -121,7 +125,8 @@ stuck_report/
   report.py     which rows and notes go into each manager's report
   render.py     HTML: manager pages + the data-quality page (self-contained, escaped)
   cli.py        command-line options and the full pipeline (run())
-tests/test_stuck_report.py
+tests/test_stuck_report.py   unit and end-to-end tests
+tests/test_browser.py        sorting + paging driven in headless Chrome (skipped if absent)
 ```
 
 ### Adding a stuck rule

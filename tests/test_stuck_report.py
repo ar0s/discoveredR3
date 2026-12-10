@@ -640,7 +640,7 @@ class EndToEndTests(unittest.TestCase):
 
     def test_tables_are_sortable(self):
         html = render_report(self.reports["Owen Price"])
-        self.assertEqual(html.count('<table class="sortable">'), 2)
+        self.assertEqual(html.count('<table class="sortable" data-page-size="25"'), 2)
         self.assertEqual(html.count('<button type="button">'), 10)  # 5 headings x 2 tables
         self.assertIn('aria-sort="ascending"><button type="button">Candidate', html)
         self.assertIn('data-type="number"><button type="button">Days stuck', html)

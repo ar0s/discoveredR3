@@ -10,7 +10,7 @@ from pathlib import Path
 
 from .dedupe import build_applications
 from .normalize import InputError, load_records, unify_manager_names
-from .render import render_data_quality, render_report
+from .render import DEFAULT_PAGE_SIZE, render_data_quality, render_report
 from .report import DATA_QUALITY_FILENAME, build_reports, report_filename, summarize_unassigned
 from .rules import EvaluationContext, find_stuck
 
@@ -40,6 +40,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--out-dir", default="output", help="where to write the reports (default: %(default)s)")
     p.add_argument("--stale-days", type=_non_negative, default=7,
                    help="rule (c): stuck if the status is unchanged for MORE than this many days (default: %(default)s)")
+    p.add_argument("--page-size", type=_non_negative, default=DEFAULT_PAGE_SIZE,
+                   help="rows per page in each table; 0 = no paging (default: %(default)s)")
     p.add_argument("--grace-days", type=_non_negative, default=1,
                    help="rules (a)/(b): stuck if waiting MORE than this many days (default: %(default)s)")
     return p.parse_args(argv)
@@ -61,7 +63,8 @@ def _unique_filenames(names: list[str]) -> list[str]:
     return out
 
 
-def run(csv_path: str | Path, ctx: EvaluationContext, out_dir: str | Path) -> list[Path]:
+def run(csv_path: str | Path, ctx: EvaluationContext, out_dir: str | Path,
+        page_size: int = DEFAULT_PAGE_SIZE) -> list[Path]:
     """Run the whole pipeline. Returns the paths of the files written.
 
     Raises ``InputError`` if the file can't be used, and ``NoApplications`` (after
@@ -90,7 +93,7 @@ def run(csv_path: str | Path, ctx: EvaluationContext, out_dir: str | Path) -> li
     written = []
     for report, name in zip(reports, _unique_filenames([r.manager for r in reports])):
         path = out / name
-        path.write_text(render_report(report), encoding="utf-8")
+        path.write_text(render_report(report, page_size=page_size), encoding="utf-8")
         written.append(path)
     written.append(dq_path)
 
@@ -115,7 +118,7 @@ def main(argv=None) -> int:
         grace_days=args.grace_days,
     )
     try:
-        run(args.csv, ctx, args.out_dir)
+        run(args.csv, ctx, args.out_dir, args.page_size)
     except InputError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

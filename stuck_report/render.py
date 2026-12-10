@@ -74,27 +74,84 @@ th[aria-sort="ascending"] button::after {{ content:" \\25B2"; color:#1f2328; }}
 th[aria-sort="descending"] button::after {{ content:" \\25BC"; color:#1f2328; }}
 th[aria-sort] {{ background:#e3e7eb; }}
 .hint {{ color:#5b636e; font-size:13px; margin:6px 0 0; }}
-@media print {{ th button::after {{ content:""; }} .hint {{ display:none; }} }}
+.pager {{ display:flex; flex-wrap:wrap; gap:6px; align-items:center; justify-content:flex-end;
+  margin:8px 0 0; font-size:13.5px; }}
+.pager button {{ font:inherit; border:1px solid #c9d0d7; background:#fff; color:#1f2328;
+  border-radius:5px; padding:3px 10px; cursor:pointer; }}
+.pager button:hover:not(:disabled) {{ background:#f1f3f5; }}
+.pager button:disabled {{ opacity:.4; cursor:default; }}
+.pager .pos {{ color:#5b636e; margin:0 6px; }}
+@media print {{ th button::after {{ content:""; }} .hint, .pager {{ display:none; }}
+  tbody tr[hidden] {{ display:table-row !important; }} }}
 """
 
-#: Click-to-sort for every ``table.sortable``. A cell's ``data-sort`` (if any) is
-#: its sort key, else its text. ``data-type="number"`` headers sort numerically,
-#: and empty values (unknown days) always go last. Ties keep the original order
-#: (last name, first name), which is stored in ``data-i`` on each row.
+#: Sorting and paging for every ``table.sortable``.
+#:
+#: * Sorting always orders the WHOLE list. A cell's ``data-sort`` (if any) is its
+#:   key, else its text. ``data-type="number"`` headers sort numerically, with
+#:   empty values (unknown days) always last. Ties keep the original order (last
+#:   name, first name), stored in ``data-i`` on each row.
+#: * Paging (``data-page-size`` rows per page) shows slice X of the current
+#:   order. Re-sorting keeps you on page X, which then shows the Xth page of the
+#:   newly sorted list. Rows off the page are hidden, not removed, so printing
+#:   (which un-hides them) and no-JavaScript viewing show every row.
 SORT_SCRIPT = """
 (function () {
   var collator = new Intl.Collator(undefined, {numeric: true, sensitivity: "base"});
-  document.querySelectorAll("table.sortable").forEach(function (table) {
+
+  function setUp(table) {
     var tbody = table.tBodies[0];
     var headers = Array.prototype.slice.call(table.tHead.rows[0].cells);
+    var rows = Array.prototype.slice.call(tbody.rows);   // the full list, current order
+    var size = parseInt(table.dataset.pageSize, 10) || 0;
+    var pages = size ? Math.max(1, Math.ceil(rows.length / size)) : 1;
+    var page = 1;
+    var pager = pages > 1 ? makePager() : null;
+
+    function makePager() {
+      var nav = document.createElement("nav");
+      nav.className = "pager";
+      nav.setAttribute("aria-label", "Pages: " + (table.getAttribute("aria-label") || "table"));
+      nav.innerHTML =
+        '<button type="button" data-go="first">&laquo; First</button>' +
+        '<button type="button" data-go="prev">&lsaquo; Previous</button>' +
+        '<span class="pos" aria-live="polite"></span>' +
+        '<button type="button" data-go="next">Next &rsaquo;</button>' +
+        '<button type="button" data-go="last">Last &raquo;</button>';
+      nav.addEventListener("click", function (e) {
+        var go = e.target.closest("button") && e.target.closest("button").dataset.go;
+        if (!go) return;
+        goTo({first: 1, prev: page - 1, next: page + 1, last: pages}[go]);
+      });
+      table.insertAdjacentElement("afterend", nav);
+      return nav;
+    }
+
+    function render() {
+      var first = (page - 1) * size, last = first + size;   // rows [first, last)
+      rows.forEach(function (row, i) { row.hidden = size > 0 && (i < first || i >= last); });
+      if (!pager) return;
+      pager.querySelector(".pos").textContent = "Page " + page + " of " + pages +
+        " \u00b7 rows " + (first + 1) + "\u2013" + Math.min(last, rows.length) +
+        " of " + rows.length;
+      pager.querySelector('[data-go="first"]').disabled = page === 1;
+      pager.querySelector('[data-go="prev"]').disabled = page === 1;
+      pager.querySelector('[data-go="next"]').disabled = page === pages;
+      pager.querySelector('[data-go="last"]').disabled = page === pages;
+    }
+
+    function goTo(n) {
+      page = Math.min(Math.max(1, n), pages);
+      render();
+    }
+
     headers.forEach(function (th, col) {
       th.querySelector("button").addEventListener("click", function () {
         var asc = th.getAttribute("aria-sort") !== "ascending";
         headers.forEach(function (h) { h.removeAttribute("aria-sort"); });
         th.setAttribute("aria-sort", asc ? "ascending" : "descending");
         var numeric = th.dataset.type === "number";
-        // Read each row's key once (fast even for thousands of rows).
-        var items = Array.prototype.map.call(tbody.rows, function (row) {
+        var items = rows.map(function (row) {               // read each key once
           var cell = row.cells[col];
           var key = cell.dataset.sort !== undefined ? cell.dataset.sort : cell.textContent.trim();
           return {row: row, i: +row.dataset.i, blank: key === "", key: numeric ? +key : key};
@@ -102,19 +159,25 @@ SORT_SCRIPT = """
         items.sort(function (a, b) {
           var cmp;
           if (numeric && (a.blank || b.blank)) {
-            cmp = a.blank - b.blank;               // unknown last, either direction
+            cmp = a.blank - b.blank;                         // unknown last, either direction
           } else {
             cmp = numeric ? a.key - b.key : collator.compare(a.key, b.key);
             if (!asc) cmp = -cmp;
           }
-          return cmp || a.i - b.i;                 // ties keep last-name order
+          return cmp || a.i - b.i;                           // ties keep last-name order
         });
+        rows = items.map(function (item) { return item.row; });
         var frag = document.createDocumentFragment();
-        items.forEach(function (item) { frag.appendChild(item.row); });
+        rows.forEach(function (row) { frag.appendChild(row); });
         tbody.appendChild(frag);
+        render();                                            // same page X, new order
       });
     });
-  });
+
+    render();
+  }
+
+  document.querySelectorAll("table.sortable").forEach(setUp);
 })();
 """
 
@@ -199,11 +262,11 @@ COLUMNS = [
 ]
 
 
-def _table(results: list[StuckResult], empty: str) -> str:
+def _table(results: list[StuckResult], empty: str, label: str, page_size: int) -> str:
     if not results:
         return f'<p class="none">{escape(empty)}</p>'
     return f"""
-<table class="sortable">
+<table class="sortable" data-page-size="{page_size}" aria-label="{escape(label)}">
 <colgroup><col class="c-cand"><col class="c-job"><col class="c-why"><col class="c-days"><col class="c-next"></colgroup>
 <thead><tr>{"".join(f'<th{attrs}><button type="button">{name}</button></th>' for name, attrs in COLUMNS)}</tr></thead>
 <tbody>{"".join(_row(i, r) for i, r in enumerate(results))}
@@ -211,7 +274,12 @@ def _table(results: list[StuckResult], empty: str) -> str:
 </table>"""
 
 
-def render_report(report: ManagerReport, generated_at: datetime | None = None) -> str:
+#: Rows per page in each table. 0 turns paging off.
+DEFAULT_PAGE_SIZE = 25
+
+
+def render_report(report: ManagerReport, generated_at: datetime | None = None,
+                  page_size: int = DEFAULT_PAGE_SIZE) -> str:
     generated_at = generated_at or datetime.now()
     own, shared = report.own_results, report.unassigned_results
     only_unassigned = report.manager == UNASSIGNED_ONLY
@@ -222,15 +290,18 @@ def render_report(report: ManagerReport, generated_at: datetime | None = None) -
         f"{_plural(len(report.results), 'candidate needs', 'candidates need')} a next step</p>",
         _banner(report.unassigned),
         _key(report),
-        '<p class="hint">Click a column heading to sort; click again to reverse.</p>',
+        '<p class="hint">Click a column heading to sort; click again to reverse.'
+        + (f" Long lists are shown {page_size} per page." if page_size else "") + "</p>",
     ]
     if not only_unassigned:
         parts.append(f"<h2>Your candidates ({len(own)})</h2>")
-        parts.append(_table(own, "None of your candidates are stuck."))
+        parts.append(_table(own, "None of your candidates are stuck.",
+                            "Your candidates", page_size))
     if report.unassigned.total_unassigned:
         parts.append(f"<h2>Unassigned candidates ({len(shared)}) "
                      f"<small>shown to every hiring manager</small></h2>")
-        parts.append(_table(shared, "No unassigned candidates are stuck."))
+        parts.append(_table(shared, "No unassigned candidates are stuck.",
+                            "Unassigned candidates", page_size))
     if any(r.days is None for r in report.results):
         parts.append('<p class="footnote">* The status date is missing in the source data, '
                      "so we can't tell how long this candidate has been waiting.</p>")
