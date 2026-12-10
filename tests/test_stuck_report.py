@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import argparse
 import csv
 import io
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -11,7 +13,7 @@ from datetime import date
 from pathlib import Path
 
 from stuck_report import rules as rules_mod
-from stuck_report.cli import _unique_filenames, main
+from stuck_report.cli import _unique_filenames, main, parse_manager_list
 from stuck_report.dedupe import build_applications
 from stuck_report.normalize import (
     ASSESSMENT_COMPLETED,
@@ -255,6 +257,105 @@ class RobustInputTests(unittest.TestCase):
             code = main([str(SAMPLE_CSV), "--out-dir", str(not_a_dir)])
         self.assertEqual(code, 2)
         self.assertIn("can't write to", err.getvalue())
+
+
+class ManagerSelectionTests(unittest.TestCase):
+    def test_parse_manager_list(self):
+        cases = {
+            "Leah Varga,Owen Price": ["Leah Varga", "Owen Price"],       # what the shell passes
+            '"Leah Varga","Owen Price"': ["Leah Varga", "Owen Price"],   # quotes kept, e.g. in a script
+            " Leah  Varga , ,Owen Price, ": ["Leah Varga", "Owen Price"],
+            '"Varga, Leah",Owen Price': ["Varga, Leah", "Owen Price"],    # comma inside a name
+            "Leah Varga,leah varga,Leah-Varga": ["Leah Varga"],                   # same person once
+        }
+        for text, expected in cases.items():
+            self.assertEqual(parse_manager_list(text), expected, text)
+        for empty in ("", ",", " , "):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                parse_manager_list(empty)
+
+    def test_selected_managers_only(self):
+        code, _, files = run_cli(SAMPLE_CSV, "--hiring-managers", "Owen Price")
+        self.assertEqual((code, files), (0, ["data_quality_notes.html",
+                                             "stuck_candidates_owen_price.html"]))
+        code, _, files = run_cli(SAMPLE_CSV, "--hiring-managers", '"Leah Varga","Owen Price"')
+        self.assertEqual(len(files), 3)
+
+    def test_names_match_ignoring_case_and_spacing(self):
+        code, _, files = run_cli(SAMPLE_CSV, "--hiring-managers", "  leah   VARGA ")
+        self.assertIn("stuck_candidates_leah_varga.html", files)
+
+    def test_unknown_manager_is_an_error_and_writes_nothing(self):
+        code, err, files = run_cli(SAMPLE_CSV, "--hiring-managers", "Leah Vargo,Owen Price")
+        self.assertEqual((code, files), (2, []))
+        self.assertIn("no hiring manager called 'Leah Vargo'", err)
+        self.assertIn("Hiring managers in the file: Leah Varga, Owen Price.", err)
+
+
+class StdoutTests(unittest.TestCase):
+    def capture(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        from contextlib import redirect_stderr
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = main([str(SAMPLE_CSV), "--as-of", "2026-11-30", *args])
+            except SystemExit as exc:  # argparse usage errors
+                code = exc.code
+        return code, out.getvalue(), err.getvalue()
+
+    def test_one_manager_to_stdout(self):
+        before = sorted(Path.cwd().iterdir())
+        code, out, err = self.capture("--hiring-managers", "Leah Varga", "--stdout")
+        self.assertEqual(code, 0)
+        self.assertTrue(out.startswith("<!DOCTYPE html>"))
+        self.assertTrue(out.rstrip().endswith("</html>"))
+        self.assertEqual(out.count("<tr data-i="), 24)
+        self.assertIn("Stuck candidates: Leah Varga", out)
+        self.assertNotIn("usable rows", out)            # the summary goes to stderr...
+        self.assertIn("Leah Varga: 24 stuck", err)
+        self.assertIn("-> standard output", err)
+        self.assertEqual(sorted(Path.cwd().iterdir()), before)   # ...and no files are written
+
+    def test_stdout_needs_exactly_one_manager(self):
+        for args in ([], ["--hiring-managers", "Leah Varga,Owen Price"]):
+            code, out, err = self.capture("--stdout", *args)
+            self.assertEqual((code, out), (2, ""))
+            self.assertIn("exactly one name", err)
+
+    def test_stdout_and_out_dir_conflict(self):
+        code, out, err = self.capture("--stdout", "--hiring-managers", "Leah Varga", "--out-dir", "x")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("not both", err)
+
+    def test_no_usable_rows_writes_nothing_to_stdout(self):
+        out, err = io.StringIO(), io.StringIO()
+        from contextlib import redirect_stderr
+        with redirect_stdout(out), redirect_stderr(err):
+            code = main([str(write_raw(HEADER_LINE + b"\n")), "--stdout",
+                         "--hiring-managers", "Leah Varga"])
+        self.assertEqual((code, out.getvalue()), (1, ""))
+
+    def test_real_pipe_is_pure_html_and_survives_early_close(self):
+        """In a real process: stdout is only HTML, and a reader that stops early is fine."""
+        import subprocess
+        cmd = [sys.executable, "-m", "stuck_report", str(SAMPLE_CSV), "--as-of", "2026-11-30",
+               "--hiring-managers", "Owen Price", "--stdout"]
+        done = subprocess.run(cmd, capture_output=True, cwd=ROOT, timeout=60)
+        self.assertEqual(done.returncode, 0)
+        self.assertTrue(done.stdout.startswith(b"<!DOCTYPE html>"))
+        self.assertTrue(done.stdout.rstrip().endswith(b"</html>"))
+        self.assertIn(b"Owen Price: 15 stuck", done.stderr)
+
+        big = write_raw(HEADER_LINE + b"\n" + b"\n".join(
+            ROW.replace(b"Al Bo", f"P{i} Q".encode()) for i in range(20_000)) + b"\n")
+        proc = subprocess.Popen([sys.executable, "-m", "stuck_report", str(big), "--as-of",
+                                 "2026-11-30", "--hiring-managers", "Leah Varga", "--stdout"],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=ROOT)
+        proc.stdout.read(100)
+        proc.stdout.close()                      # reader stops early, like `| head`
+        err = proc.stderr.read()
+        self.assertEqual(proc.wait(timeout=60), 1)
+        self.assertNotIn(b"Traceback", err)
 
 
 class ScaleTests(unittest.TestCase):

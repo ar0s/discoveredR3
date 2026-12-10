@@ -14,6 +14,8 @@ Requires only the Python standard library. Tested on Python 3.15.
 ```bash
 python3 -m stuck_report --as-of 2026-11-30           # reads applicants.csv, writes output/
 python3 -m stuck_report data.csv --out-dir reports   # counts days from today
+python3 -m stuck_report --hiring-managers "Leah Varga","Owen Price"  # only these two
+python3 -m stuck_report --hiring-managers "Leah Varga" --stdout | ...  # one report, no files
 python3 -m unittest discover -s tests -t .           # run the tests
 ```
 
@@ -21,7 +23,9 @@ python3 -m unittest discover -s tests -t .           # run the tests
 |---|---|---|
 | `csv` | `applicants.csv` | Source file |
 | `--as-of YYYY-MM-DD` | today | Date to count days stuck from |
+| `--hiring-managers NAMES` | all | Only these managers, comma-separated. Case and spacing are ignored. An unknown name is an error that lists the valid ones |
 | `--out-dir` | `output` | Where the pages are written |
+| `--stdout` | off | Write the report to standard output instead of files. Needs `--hiring-managers` with exactly one name. Only HTML goes to stdout; the summary goes to stderr, and no files are written |
 | `--stale-days N` | 7 | Rule (c): stuck after **more than** N days without a change |
 | `--grace-days N` | 1 | Rules (a), (b): stuck after **more than** N days waiting |
 | `--page-size N` | 25 | Rows per page; `0` turns paging off |
