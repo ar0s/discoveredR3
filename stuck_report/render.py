@@ -18,7 +18,7 @@ from collections import defaultdict
 from datetime import date, datetime
 from html import escape
 
-from .normalize import DataIssue
+from .normalize import DataIssue, sort_name, stage_index
 from .report import ManagerReport, UNASSIGNED_ONLY, UnassignedSummary
 from .rules import EvaluationContext, StuckResult, StuckRule
 
@@ -52,7 +52,7 @@ h2 small {{ font-weight:400; color:#5b636e; font-size:14px; }}
   margin-right:4px; }}
 table {{ border-collapse:collapse; width:100%; border:1px solid #d8dde3; table-layout:fixed; }}
 col.c-cand {{ width:25%; }} col.c-job {{ width:15%; }} col.c-why {{ width:22%; }}
-col.c-days {{ width:10%; }} col.c-next {{ width:28%; }}
+col.c-days {{ width:12%; }} col.c-next {{ width:26%; }}
 td.candidate {{ overflow-wrap:anywhere; }}
 th, td {{ text-align:left; vertical-align:top; padding:9px 12px; border-bottom:1px solid #d8dde3; }}
 th {{ background:#f1f3f5; font-size:13px; color:#3d4651; }}
@@ -67,10 +67,52 @@ tr.unassigned td:first-child {{ box-shadow:inset 5px 0 0 {UNASSIGNED_EDGE}; }}
 .footnote, footer {{ color:#5b636e; font-size:13px; margin-top:10px; }}
 footer {{ margin-top:28px; border-top:1px solid #d8dde3; padding-top:10px; }}
 ul.issues li {{ margin:3px 0; }}
+th button {{ all:unset; cursor:pointer; display:block; width:100%; white-space:nowrap; }}
+th button:focus-visible {{ outline:2px solid #1a5fb4; outline-offset:2px; }}
+th button::after {{ content:" \\2195"; color:#9aa3ad; }}
+th[aria-sort="ascending"] button::after {{ content:" \\25B2"; color:#1f2328; }}
+th[aria-sort="descending"] button::after {{ content:" \\25BC"; color:#1f2328; }}
+th[aria-sort] {{ background:#e3e7eb; }}
+.hint {{ color:#5b636e; font-size:13px; margin:6px 0 0; }}
+@media print {{ th button::after {{ content:""; }} .hint {{ display:none; }} }}
+"""
+
+#: Click-to-sort for every ``table.sortable``. A cell's ``data-sort`` (if any) is
+#: its sort key, else its text. ``data-type="number"`` headers sort numerically,
+#: and empty values (unknown days) always go last. Ties keep the original order
+#: (last name, first name), which is stored in ``data-i`` on each row.
+SORT_SCRIPT = """
+document.querySelectorAll("table.sortable").forEach(function (table) {
+  var tbody = table.tBodies[0];
+  var headers = Array.prototype.slice.call(table.tHead.rows[0].cells);
+  headers.forEach(function (th, col) {
+    th.querySelector("button").addEventListener("click", function () {
+      var asc = th.getAttribute("aria-sort") !== "ascending";
+      headers.forEach(function (h) { h.removeAttribute("aria-sort"); });
+      th.setAttribute("aria-sort", asc ? "ascending" : "descending");
+      var numeric = th.dataset.type === "number";
+      var key = function (row) {
+        var cell = row.cells[col];
+        return cell.dataset.sort !== undefined ? cell.dataset.sort : cell.textContent.trim();
+      };
+      var rows = Array.prototype.slice.call(tbody.rows);
+      rows.sort(function (a, b) {
+        var x = key(a), y = key(b), cmp;
+        if (numeric && (x === "" || y === "")) {
+          cmp = (x === "") - (y === "");          // unknown last, either direction
+          return cmp || a.dataset.i - b.dataset.i;
+        }
+        cmp = numeric ? x - y : x.localeCompare(y, undefined, {numeric: true, sensitivity: "base"});
+        return (asc ? cmp : -cmp) || a.dataset.i - b.dataset.i;
+      });
+      rows.forEach(function (row) { tbody.appendChild(row); });
+    });
+  });
+});
 """
 
 
-def _page(title: str, body: str, extra_css: str = "") -> str:
+def _page(title: str, body: str, extra_css: str = "", script: str = "") -> str:
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -82,7 +124,7 @@ def _page(title: str, body: str, extra_css: str = "") -> str:
 <body>
 <main>
 {body}
-</main>
+</main>{f"<script>{script}</script>" if script else ""}
 </body>
 </html>
 """
@@ -118,30 +160,44 @@ def _key(report: ManagerReport) -> str:
     return f'<div class="key">{"".join(items)}</div>'
 
 
-def _row(res: StuckResult) -> str:
+def _row(index: int, res: StuckResult) -> str:
     app = res.app
     rule = res.primary  # one reason per row: the most specific one
-    days = "Unknown*" if res.days is None else str(res.days)
-    job_cell = (f'<td class="unassigned">{escape(app.job_title)}<small>Unassigned</small></td>'
-                if app.is_unassigned else f"<td>{escape(app.job_title)}</td>")
+    last, first = sort_name(app.name)
+    name_key = escape(f"{last}, {first} | {app.job_title.casefold()}")
+    why_key = f"{rule.priority:04d} {stage_index(app.status):02d}"  # by reason, then stage
+    days, days_key = ("Unknown*", "") if res.days is None else (str(res.days), str(res.days))
+    job = escape(app.job_title)
+    job_cell = (f'<td class="unassigned" data-sort="{job}">{job}<small>Unassigned</small></td>'
+                if app.is_unassigned else f"<td>{job}</td>")
     return f"""
-<tr{' class="unassigned"' if app.is_unassigned else ''}>
-  <td class="candidate">{escape(app.name)}<br><a href="mailto:{escape(app.email)}">{escape(app.email)}</a></td>
+<tr data-i="{index}"{' class="unassigned"' if app.is_unassigned else ''}>
+  <td class="candidate" data-sort="{name_key}">{escape(app.name)}<br><a href="mailto:{escape(app.email)}">{escape(app.email)}</a></td>
   {job_cell}
-  <td class="why r-{escape(rule.id)}">{escape(rule.label)}<small>Status: {escape(app.status)}</small></td>
-  <td class="days">{days}</td>
+  <td class="why r-{escape(rule.id)}" data-sort="{why_key}">{escape(rule.label)}<small>Status: {escape(app.status)}</small></td>
+  <td class="days" data-sort="{days_key}">{days}</td>
   <td>{escape(res.next_action)}</td>
 </tr>"""
+
+
+#: (heading, header attributes). The first column is the initial sort.
+COLUMNS = [
+    ("Candidate", ' aria-sort="ascending"'),
+    ("Job", ""),
+    ("Why stuck", ""),
+    ("Days stuck", ' data-type="number"'),
+    ("Next step", ""),
+]
 
 
 def _table(results: list[StuckResult], empty: str) -> str:
     if not results:
         return f'<p class="none">{escape(empty)}</p>'
     return f"""
-<table>
+<table class="sortable">
 <colgroup><col class="c-cand"><col class="c-job"><col class="c-why"><col class="c-days"><col class="c-next"></colgroup>
-<thead><tr><th>Candidate</th><th>Job</th><th>Why stuck</th><th>Days stuck</th><th>Next step</th></tr></thead>
-<tbody>{"".join(_row(r) for r in results)}
+<thead><tr>{"".join(f'<th{attrs}><button type="button">{name}</button></th>' for name, attrs in COLUMNS)}</tr></thead>
+<tbody>{"".join(_row(i, r) for i, r in enumerate(results))}
 </tbody>
 </table>"""
 
@@ -157,6 +213,7 @@ def render_report(report: ManagerReport, generated_at: datetime | None = None) -
         f"{_plural(len(report.results), 'candidate needs', 'candidates need')} a next step</p>",
         _banner(report.unassigned),
         _key(report),
+        '<p class="hint">Click a column heading to sort; click again to reverse.</p>',
     ]
     if not only_unassigned:
         parts.append(f"<h2>Your candidates ({len(own)})</h2>")
@@ -170,7 +227,8 @@ def render_report(report: ManagerReport, generated_at: datetime | None = None) -
                      "so we can't tell how long this candidate has been waiting.</p>")
     parts.append(f"<footer>Days stuck = days since the status last changed. "
                  f"Generated {generated_at:%Y-%m-%d %H:%M} from {escape(report.source_name)}.</footer>")
-    return _page(f"Stuck candidates: {report.manager}", "\n".join(parts), _rule_css(report.rules))
+    return _page(f"Stuck candidates: {report.manager}", "\n".join(parts),
+                 _rule_css(report.rules), SORT_SCRIPT)
 
 
 # --------------------------------------------------------------------------

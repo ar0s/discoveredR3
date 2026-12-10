@@ -448,12 +448,30 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(names, ["Esme Bellamy", "Bruno Castell", "Esme Castell", "Luca Dorsey",
                                  "Hugo Fairbanks", "Hugo Jessop"])
 
+    def test_tables_are_sortable(self):
+        html = render_report(self.reports["Owen Price"])
+        self.assertEqual(html.count('<table class="sortable">'), 2)
+        self.assertEqual(html.count('<button type="button">'), 10)  # 5 headings x 2 tables
+        self.assertIn('aria-sort="ascending"><button type="button">Candidate', html)
+        self.assertIn('data-type="number"><button type="button">Days stuck', html)
+        self.assertIn("<script>", html)
+        # Sort keys: candidate by "last, first | job"; unknown days are empty.
+        self.assertIn('data-sort="dorsey, luca | plumber"', html)
+        self.assertIn('class="days" data-sort="19">19<', html)
+        self.assertIn('class="days" data-sort="">Unknown*<', html)
+        # Rows carry their default (name-order) position for tie-breaking.
+        self.assertIn('<tr data-i="0">', html)
+
+    def test_data_quality_page_has_no_script(self):
+        html = render_data_quality([], summarize_unassigned(self.apps, []), "a.csv", CTX)
+        self.assertNotIn("<script>", html)
+
     def test_page_splits_own_and_unassigned_one_reason_per_row(self):
         html = render_report(self.reports["Owen Price"])
         self.assertIn("Your candidates (8)", html)
         self.assertIn("Unassigned candidates (6)", html)
         self.assertEqual(html.count('<td class="why '), 14)  # one reason cell per row
-        self.assertEqual(html.count('<tr class="unassigned">'), 6)
+        self.assertEqual(html.count(' class="unassigned">\n  <td class="candidate"'), 6)
         self.assertNotIn("Teo Holm", html)  # stuck? no: Offer Sent only 6 days
         # Data issues live on the office manager's page, not here.
         self.assertNotIn("exact copy", html)

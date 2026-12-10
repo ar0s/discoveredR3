@@ -44,6 +44,10 @@ python3 -m unittest discover -s tests -t .          # run the tests
   *Unknown\**, with a footnote.
 * **Row order:** last name, then first name, then job title. The last name is
   the last word of *Candidate Name*.
+* **Sortable columns:** click a heading to sort that table, and click again to
+  reverse. *Days stuck* sorts as a number, and *Unknown* always goes to the bottom.
+  *Why stuck* groups rows by reason. Ties keep the name order. The pages work
+  without JavaScript too, and then show the default name order.
 
 ## How the messy data is handled
 
