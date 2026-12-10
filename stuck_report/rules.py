@@ -40,6 +40,7 @@ from .normalize import (
     OFFER_SENT,
     SEND_ASSESSMENT,
     TERMINAL_STATUSES,
+    sort_name,
 )
 
 # --------------------------------------------------------------------------
@@ -58,12 +59,12 @@ class EvaluationContext:
 
 #: Suggested next step for each status. A rule can override it.
 NEXT_ACTIONS: dict[str, str] = {
-    NEW_CANDIDATE: "Send the assessment to the candidate.",
-    SEND_ASSESSMENT: "Confirm the assessment was sent, then remind the candidate to complete it.",
+    NEW_CANDIDATE: "Send the assessment.",
+    SEND_ASSESSMENT: "Remind the candidate to complete the assessment.",
     ASSESSMENT_COMPLETED: "Review the assessment, then request an interview or reject.",
-    INTERVIEW_REQUESTED: "Contact the candidate to schedule the interview, or reject if they don't respond.",
-    INTERVIEW_SCHEDULED: "Record the interview outcome: send an offer or reject. Reschedule if the interview didn't happen.",
-    OFFER_SENT: "Follow up on the offer. If it was accepted or declined, ask the office manager to close out the application.",
+    INTERVIEW_REQUESTED: "Contact the candidate to schedule the interview.",
+    INTERVIEW_SCHEDULED: "Record the outcome: send an offer or reject.",
+    OFFER_SENT: "Follow up on the offer. If it was accepted or declined, tell the office manager.",
 }
 
 
@@ -84,7 +85,7 @@ class StuckRule:
     id: str
     code: str  # short letter shown in the legend, e.g. "a"
     label: str
-    description: str
+    description: str  # may use {grace} and {stale}: the first day count that is stuck
     color: str  # background color for the badge and the "Why stuck" cell
     text_color: str
     priority: int  # lower = more specific; the most specific match sets the row color
@@ -93,6 +94,9 @@ class StuckRule:
 
     def evaluate(self, app: Application, ctx: EvaluationContext) -> Match | None:
         return self.check(app, ctx)
+
+    def describe(self, ctx: EvaluationContext) -> str:
+        return self.description.format(grace=ctx.grace_days + 1, stale=ctx.stale_days + 1)
 
 
 #: All registered rules, in registration order.
@@ -143,8 +147,7 @@ def _waiting_longer_than(app: Application, ctx: EvaluationContext, limit: int) -
     id="assessment-no-followup",
     code="a",
     label="Assessment done, no follow-up",
-    description="The candidate finished the assessment, but nobody has followed up "
-                "(no interview requested and no rejection) for more than the grace period.",
+    description="Finished the assessment, but no interview requested after {grace}+ days.",
     color="#E9DFFB", text_color="#4B2A86",
     priority=10,
 )
@@ -157,9 +160,8 @@ def assessment_no_followup(app: Application, ctx: EvaluationContext) -> Match | 
 @stuck_rule(
     id="interview-not-started",
     code="b",
-    label="Interview requested, not scheduled",
-    description="The candidate was invited to interview, but the interview hasn't been "
-                "scheduled for more than the grace period.",
+    label="Interview not scheduled",
+    description="Invited to interview, but nothing scheduled after {grace}+ days.",
     color="#D7E9FB", text_color="#0D4A87",
     priority=20,
 )
@@ -172,21 +174,17 @@ def interview_not_started(app: Application, ctx: EvaluationContext) -> Match | N
 @stuck_rule(
     id="status-stale",
     code="c",
-    label="No change in over a week",
-    description="The application status hasn't changed in more than a week. "
-                "Rejected applications are never stuck.",
+    label="No update in over a week",
+    description="Status unchanged for {stale}+ days.",
     color="#FDE7C8", text_color="#7F4500",
     priority=90,  # the most general rule; the specific ones take the row color
 )
 def status_stale(app: Application, ctx: EvaluationContext) -> Match | None:
     if app.status in TERMINAL_STATUSES:
         return None
-    match = _waiting_longer_than(app, ctx, ctx.stale_days)
-    if match and app.status == OFFER_SENT:
-        offer_note = ("Treated as stuck because there is no \"Offer Accepted\" status. "
-                      "If this candidate is done, tell the office manager.")
-        match = Match(f"{match.note} {offer_note}" if match.note else offer_note)
-    return match
+    # Offer Sent is included: there is no "Offer Accepted" status, so the office
+    # manager removes finished candidates by hand.
+    return _waiting_longer_than(app, ctx, ctx.stale_days)
 
 
 # --------------------------------------------------------------------------
@@ -226,8 +224,8 @@ def evaluate(app: Application, ctx: EvaluationContext,
 def find_stuck(apps: list[Application], ctx: EvaluationContext,
                rules: list[StuckRule] | None = None) -> list[StuckResult]:
     results = [res for app in apps if (res := evaluate(app, ctx, rules)) is not None]
-    # Unknown days first (they could be arbitrarily old), then longest stuck first.
-    results.sort(key=lambda r: (r.days is not None, -(r.days or 0), r.app.name))
+    # By last name, then first name; job title separates one person's applications.
+    results.sort(key=lambda r: (*sort_name(r.app.name), r.app.job_title.casefold(), r.app.email))
     return results
 
 

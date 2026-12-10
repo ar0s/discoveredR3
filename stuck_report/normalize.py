@@ -107,6 +107,16 @@ def parse_score(raw: str | None) -> int | None:
 AppKey = tuple[str, str, str]
 
 
+def sort_name(name: str) -> tuple[str, str]:
+    """(last name, first names) for sorting. The last word is taken as the last name.
+
+    "Alba Gallo" -> ("gallo", "alba"); "Mary Ann de Vries" -> ("vries", "mary ann de").
+    Multi-word surnames would need a separate last-name column in the source.
+    """
+    parts = clean(name).casefold().split(" ")
+    return (parts[-1], " ".join(parts[:-1]))
+
+
 def make_key(name: str, email: str, job_title: str) -> AppKey:
     return (name.casefold(), email.casefold(), job_title.casefold())
 

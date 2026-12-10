@@ -4,9 +4,11 @@ Each manager gets:
 
 * their own stuck applications, plus every **unassigned** stuck application
   (unassigned rows are deliberately repeated in every report);
-* data issues for their applications, unassigned applications, and the file as
-  a whole;
 * a summary of unassigned applications, so the gap gets fixed upstream.
+
+Data issues go to a separate page for the office manager, who owns the data.
+``ManagerReport.issues`` still holds the ones that touch this manager, in case
+a later version wants to show them.
 """
 
 from __future__ import annotations
@@ -44,19 +46,20 @@ class ManagerReport:
     source_name: str
 
     @property
+    def own_results(self) -> list[StuckResult]:
+        return [r for r in self.results if not r.app.is_unassigned]
+
+    @property
+    def unassigned_results(self) -> list[StuckResult]:
+        return [r for r in self.results if r.app.is_unassigned]
+
+    @property
     def own_count(self) -> int:
-        return sum(1 for r in self.results if not r.app.is_unassigned)
+        return len(self.own_results)
 
     @property
     def unassigned_count(self) -> int:
-        return sum(1 for r in self.results if r.app.is_unassigned)
-
-    def count_for_rule(self, rule: StuckRule) -> int:
-        return sum(1 for r in self.results if any(m[0] is rule for m in r.matches))
-
-    @property
-    def unknown_days_count(self) -> int:
-        return sum(1 for r in self.results if r.days is None)
+        return len(self.unassigned_results)
 
 
 def summarize_unassigned(apps: list[Application], stuck: list[StuckResult]) -> UnassignedSummary:
@@ -111,3 +114,6 @@ def slugify(text: str) -> str:
 
 def report_filename(manager: str) -> str:
     return f"stuck_candidates_{slugify(manager)}.html"
+
+
+DATA_QUALITY_FILENAME = "data_quality_notes.html"

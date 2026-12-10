@@ -1,8 +1,15 @@
 # Stuck-candidate reports
 
-Builds one HTML page per hiring manager, listing that manager's **stuck candidates**
-plus every **unassigned** stuck candidate. Unassigned candidates are repeated in
-every report on purpose.
+Builds simple HTML pages from `applicants.csv`:
+
+* **`stuck_candidates_<manager>.html`**, one per hiring manager. Each has two
+  tables: *Your candidates* and *Unassigned candidates*. Unassigned candidates are
+  repeated in every manager's page on purpose. Each row gives the candidate, job,
+  one color-coded reason, days stuck, and the next step. A red banner at the top
+  points out jobs with no hiring manager.
+* **`data_quality_notes.html`**, for the office manager. It lists every problem
+  found in the source data (duplicates, dropped rows, missing dates, odd scores)
+  and how each was handled. Hiring managers don't see this page.
 
 Python 3.10+ only, no dependencies.
 
@@ -16,7 +23,7 @@ python3 -m unittest discover -s tests -t .          # run the tests
 |---|---|---|
 | `csv` | `applicants.csv` | Source file |
 | `--as-of YYYY-MM-DD` | today | Date used to count days stuck |
-| `--out-dir` | `output` | Where the HTML files go (`stuck_candidates_<manager>.html`) |
+| `--out-dir` | `output` | Where the HTML files go |
 | `--stale-days N` | 7 | Rule (c) applies after **more than** N days without change |
 | `--grace-days N` | 1 | Rules (a)/(b) apply after **more than** N days waiting |
 
@@ -25,22 +32,23 @@ python3 -m unittest discover -s tests -t .          # run the tests
 | Code | Rule | Applies when |
 |---|---|---|
 | (a) | Assessment done, no follow-up | Status is *Assessment Completed* for more than the grace period |
-| (b) | Interview requested, not scheduled | Status is *Interview Requested* for more than the grace period |
-| (c) | No change in over a week | Any status except *Rejected*, unchanged for more than `stale-days` |
+| (b) | Interview not scheduled | Status is *Interview Requested* for more than the grace period |
+| (c) | No update in over a week | Any status except *Rejected*, unchanged for more than `stale-days` |
 
-* An application can match several rules. Every match is shown as a badge. The most
-  specific one, (a) or (b) before (c), sets the cell color and the suggested action.
+* When an application matches several rules, the page shows one reason: the most
+  specific, (a) or (b) before (c). That reason sets the cell color and the next step.
 * **Days stuck** = days in the current status as of `--as-of`.
 * **Offer Sent counts as stuck.** There is no *Offer Accepted* or *Hired* status, so
-  the report says so and asks managers to tell the office manager when a candidate
-  is done.
+  the next step asks the manager to tell the office manager when a candidate is done.
 * **Missing status date:** the application is still checked. Days show as
-  *Unknown* with a "please verify" flag, and those rows sort to the top.
+  *Unknown\**, with a footnote.
+* **Row order:** last name, then first name, then job title. The last name is
+  the last word of *Candidate Name*.
 
 ## How the messy data is handled
 
 All of this happens before the rules run, and each change is listed in the
-report's **Data quality notes** section.
+office manager's **`data_quality_notes.html`**.
 
 * **Statuses** are matched regardless of case and written one way (`New candidate`
   becomes `New Candidate`).
@@ -73,7 +81,7 @@ stuck_report/
   dedupe.py     Records -> Application: duplicates, bad transitions, current status
   rules.py      the stuck rules, thresholds (EvaluationContext), next actions
   report.py     which rows and notes go into each manager's report
-  render.py     HTML (self-contained, all values escaped, prints in color)
+  render.py     HTML: manager pages + the data-quality page (self-contained, escaped)
   cli.py        command-line options and the full pipeline (run())
 tests/test_stuck_report.py
 ```
@@ -87,7 +95,7 @@ Add a function to `stuck_report/rules.py`:
     id="offer-no-response",
     code="d",
     label="Offer unanswered",
-    description="An offer has gone unanswered for more than 5 days.",
+    description="Offer unanswered after 6+ days.",  # {grace}/{stale} placeholders work too
     color="#E0F2E9", text_color="#1D5C3A",
     priority=30,                                   # lower = more specific
     action=lambda app: "Call the candidate about the offer.",  # optional
@@ -98,7 +106,6 @@ def offer_no_response(app, ctx):
     return _waiting_longer_than(app, ctx, 5)       # or Match() / Match("note")
 ```
 
-The legend, badges, summary cards, colors and row ordering pick it up
-automatically. Suggested next actions per status are in `NEXT_ACTIONS`. A
+The color key, cell colors and row ordering pick it up automatically. Suggested next actions per status are in `NEXT_ACTIONS`. A
 pipeline change, such as adding *Offer Accepted*, goes in `PIPELINE` /
 `TERMINAL_STATUSES` in `normalize.py`.

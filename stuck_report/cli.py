@@ -9,8 +9,8 @@ from pathlib import Path
 
 from .dedupe import build_applications
 from .normalize import load_records
-from .render import render_report
-from .report import build_reports, report_filename
+from .render import render_data_quality, render_report
+from .report import DATA_QUALITY_FILENAME, build_reports, report_filename, summarize_unassigned
 from .rules import EvaluationContext, find_stuck
 
 
@@ -60,6 +60,10 @@ def run(csv_path: str | Path, ctx: EvaluationContext, out_dir: str | Path) -> li
         path = out / report_filename(report.manager)
         path.write_text(render_report(report), encoding="utf-8")
         written.append(path)
+    dq_path = out / DATA_QUALITY_FILENAME
+    dq_path.write_text(render_data_quality(issues, summarize_unassigned(apps, stuck),
+                                           csv_path.name, ctx), encoding="utf-8")
+    written.append(dq_path)
 
     print(f"{len(records)} usable rows -> {len(apps)} applications; "
           f"{len(stuck)} stuck as of {ctx.as_of.isoformat()}.")
@@ -69,6 +73,7 @@ def run(csv_path: str | Path, ctx: EvaluationContext, out_dir: str | Path) -> li
     for report, path in zip(reports, written):
         print(f"  {report.manager}: {len(report.results)} stuck "
               f"({report.own_count} assigned, {report.unassigned_count} unassigned) -> {path}")
+    print(f"  Office manager: data quality notes -> {dq_path}")
     return written
 
 

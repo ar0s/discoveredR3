@@ -25,8 +25,9 @@ from stuck_report.normalize import (
     load_records,
     normalize_status,
     parse_date,
+    sort_name,
 )
-from stuck_report.render import render_report
+from stuck_report.render import render_data_quality, render_report
 from stuck_report.report import build_reports, report_filename, summarize_unassigned
 from stuck_report.rules import (
     EvaluationContext,
@@ -233,10 +234,16 @@ class RuleTests(unittest.TestCase):
     def test_rejected_is_never_stuck(self):
         self.assertEqual(rule_ids(one_app(status=REJECTED, when=self.days_ago(100))), [])
 
-    def test_offer_sent_can_be_stuck_with_note(self):
+    def test_offer_sent_can_be_stuck(self):
         res = evaluate(one_app(status=OFFER_SENT, when=self.days_ago(12)), CTX)
         self.assertEqual(res.primary.id, "status-stale")
-        self.assertIn("Offer Accepted", res.matches[0][1].note)
+        self.assertIn("tell the office manager", res.next_action)
+
+    def test_key_text_uses_thresholds(self):
+        by_id = {r.id: r for r in rules_mod.RULES}
+        self.assertIn("2+ days", by_id["assessment-no-followup"].describe(CTX))
+        self.assertIn("8+ days", by_id["status-stale"].describe(CTX))
+        self.assertIn("4+ days", by_id["status-stale"].describe(EvaluationContext(AS_OF, stale_days=3)))
 
     def test_missing_date_still_listed_with_unknown_days(self):
         res = evaluate(one_app(status=INTERVIEW_REQUESTED, when=None), CTX)
@@ -254,13 +261,24 @@ class RuleTests(unittest.TestCase):
         res = evaluate(one_app(status=ASSESSMENT_COMPLETED, when=date(2026, 12, 5)), CTX)
         self.assertIsNone(res)
 
-    def test_sort_unknown_first_then_longest(self):
+    def test_sorted_by_last_then_first_name_then_job(self):
+        stale = self.days_ago(20)
         apps, _ = build_applications([
-            rec(2, name="A A", status=SEND_ASSESSMENT, when=self.days_ago(9)),
-            rec(3, name="B B", status=SEND_ASSESSMENT, when=None),
-            rec(4, name="C C", status=SEND_ASSESSMENT, when=self.days_ago(20)),
+            rec(2, name="Zoe Adams", status=SEND_ASSESSMENT, when=stale),
+            rec(3, name="alba gallo", status=SEND_ASSESSMENT, when=None),   # case-insensitive
+            rec(4, name="Bob Adams", status=SEND_ASSESSMENT, when=self.days_ago(9)),
+            rec(5, name="Alba Gallo", job="Electrician", status=SEND_ASSESSMENT, when=stale),
+            rec(6, name="Cy Brandt", status=SEND_ASSESSMENT, when=stale),
         ])
-        self.assertEqual([r.app.name for r in find_stuck(apps, CTX)], ["B B", "C C", "A A"])
+        got = [(r.app.name, r.app.job_title) for r in find_stuck(apps, CTX)]
+        self.assertEqual(got, [("Bob Adams", "Plumber"), ("Zoe Adams", "Plumber"),
+                               ("Cy Brandt", "Plumber"), ("Alba Gallo", "Electrician"),
+                               ("alba gallo", "Plumber")])
+
+    def test_sort_name(self):
+        self.assertEqual(sort_name("Alba Gallo"), ("gallo", "alba"))
+        self.assertEqual(sort_name("  Mary Ann  Jessop "), ("jessop", "mary ann"))
+        self.assertEqual(sort_name("Cher"), ("cher", ""))
 
     def test_new_rule_can_be_plugged_in(self):
         """The design point: a new definition of "stuck" is one function."""
@@ -321,7 +339,16 @@ class ReportTests(unittest.TestCase):
     def test_empty_report_renders(self):
         apps, issues = build_applications([rec(2, status=REJECTED, when=date(2026, 11, 1))])
         report = build_reports(apps, issues, [], CTX, "a.csv")[0]
-        self.assertIn("No stuck candidates", render_report(report))
+        self.assertIn("None of your candidates are stuck", render_report(report))
+
+    def test_data_quality_page_lists_issues(self):
+        apps, issues = build_applications([
+            rec(5, status=SEND_ASSESSMENT, when=date(2026, 11, 12)),
+            rec(47, status=SEND_ASSESSMENT, when=date(2026, 11, 12)),
+        ])
+        html = render_data_quality(issues, summarize_unassigned(apps, []), "a.csv", CTX)
+        self.assertIn("Exact duplicates removed (1)", html)
+        self.assertIn("row 47 is an exact copy of row 5", html)
 
 
 # --------------------------------------------------------------------------
@@ -408,8 +435,28 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(u.fully_unassigned_jobs, [("Electrician", 10)])
         self.assertEqual(u.stuck_unassigned, 6)
         for report in self.reports.values():
-            self.assertIn("Electrician applications have no hiring manager",
+            self.assertIn("No Electrician application has a hiring manager",
                           render_report(report))
+
+    def test_tables_in_last_name_order(self):
+        names = [r.app.name for r in self.reports["Owen Price"].own_results]
+        self.assertEqual(names, ["Kira Abara", "Paz Castell", "Hugo Dorsey", "Luca Dorsey", "Luca Dorsey",
+                                 "Rafa Ellwood", "Rafa Ellwood", "Cleo Fairbanks"])
+        jobs = [r.app.job_title for r in self.reports["Owen Price"].own_results]
+        self.assertEqual(jobs[3:7], ["HVAC Technician", "Plumber", "HVAC Technician", "Plumber"])
+        names = [r.app.name for r in self.reports["Leah Varga"].unassigned_results]
+        self.assertEqual(names, ["Esme Bellamy", "Bruno Castell", "Esme Castell", "Luca Dorsey",
+                                 "Hugo Fairbanks", "Hugo Jessop"])
+
+    def test_page_splits_own_and_unassigned_one_reason_per_row(self):
+        html = render_report(self.reports["Owen Price"])
+        self.assertIn("Your candidates (8)", html)
+        self.assertIn("Unassigned candidates (6)", html)
+        self.assertEqual(html.count('<td class="why '), 14)  # one reason cell per row
+        self.assertEqual(html.count('<tr class="unassigned">'), 6)
+        self.assertNotIn("Teo Holm", html)  # stuck? no: Offer Sent only 6 days
+        # Data issues live on the office manager's page, not here.
+        self.assertNotIn("exact copy", html)
 
     def test_issue_counts(self):
         kinds = sorted(i.kind for i in self.issues)
@@ -429,11 +476,12 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(days[("Esme Bellamy", "Electrician")], 8)
         self.assertIsNone(days[("Cleo Fairbanks", "HVAC Technician")])
 
-    def test_cli_writes_both_files(self):
+    def test_cli_writes_all_files(self):
         with tempfile.TemporaryDirectory() as out, redirect_stdout(io.StringIO()):
             self.assertEqual(main([str(SAMPLE_CSV), "--as-of", "2026-11-30", "--out-dir", out]), 0)
             names = sorted(p.name for p in Path(out).iterdir())
-        self.assertEqual(names, ["stuck_candidates_leah_varga.html",
+        self.assertEqual(names, ["data_quality_notes.html",
+                                 "stuck_candidates_leah_varga.html",
                                  "stuck_candidates_owen_price.html"])
 
 
