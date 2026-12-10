@@ -1,28 +1,31 @@
 """Stuck-candidate rules.
 
 Each rule is a plain function that looks at one ``Application`` and returns a
-``Match`` if the application is stuck for that reason (or ``None`` if not). The
-``@stuck_rule`` decorator registers it along with how it is shown in the
-report: label, colors, priority and an optional next action.
+``Match`` if the application is stuck for that reason, or ``None`` if not. The
+``@stuck_rule`` decorator registers it with how it is shown on the page: label,
+key text, colors, priority and an optional next step.
 
 To add a rule::
 
     @stuck_rule(
-        id="my-new-rule",
-        code="d",
-        label="Short label for the badge",
-        description="One sentence for the legend.",
-        color="#E0F2E9", text_color="#1D5C3A",
-        priority=30,
+        id="offer-no-response",
+        code="e",                        # next free letter
+        label="Offer unanswered",        # shown in the "Why stuck" cell
+        description="Offer unanswered after 6+ days.",  # color key; {grace}/{stale} allowed
+        color="#E8EAF6", text_color="#283593",
+        priority=30,                     # lower wins when a row matches several rules
+        action=lambda app: "Call the candidate about the offer.",  # optional
     )
-    def my_new_rule(app, ctx):
-        if <condition>:
-            return Match()
-        return None
+    def offer_no_response(app, ctx):
+        if app.status != OFFER_SENT:
+            return None
+        return _waiting_longer_than(app, ctx, 5)   # or Match() / Match("note")
 
-The rule shows up in the legend, the badges, the summary counts and the HTML
-automatically. Thresholds live in ``EvaluationContext``, so they can be changed
-from the command line without editing rules.
+A new rule appears in the color key and the "Why stuck" cells automatically.
+``Match("note")`` shows the note under the status when that rule is the row's
+reason. Without ``action``, the next step comes from ``NEXT_ACTIONS``.
+Thresholds live in ``EvaluationContext``, so they can be changed from the
+command line without editing rules.
 """
 
 from __future__ import annotations
