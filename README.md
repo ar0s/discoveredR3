@@ -34,9 +34,14 @@ python3 -m unittest discover -s tests -t .          # run the tests
 | (a) | Assessment done, no follow-up | Status is *Assessment Completed* for more than the grace period |
 | (b) | Interview not scheduled | Status is *Interview Requested* for more than the grace period |
 | (c) | No update in over a week | Any status except *Rejected*, unchanged for more than `stale-days` |
+| (d) | Status may be out of date | Status is *New Candidate* or *Send Assessment* but a score is recorded. No waiting period. |
 
-* When an application matches several rules, the page shows one reason: the most
-  specific, (a) or (b) before (c). That reason sets the cell color and the next step.
+* When an application matches several rules, the page shows one reason: (d) first,
+  then (a) or (b), then (c). That reason sets the cell color and the next step.
+* For (d), the score is shown under the status ("Score on file: 72"). The next step
+  asks the manager to confirm whether the assessment was done, then either fix the
+  status or have the score removed. This is the only place a score appears on the
+  managers' pages.
 * **Days stuck** = days in the current status as of `--as-of`.
 * **Offer Sent counts as stuck.** There is no *Offer Accepted* or *Hired* status, so
   the next step asks the manager to tell the office manager when a candidate is done.
@@ -71,11 +76,13 @@ office manager's **`data_quality_notes.html`**.
 * **Unassigned jobs:** if every application for a job lacks a manager (today, all
   10 *Electrician* applications), each report opens with a red banner asking for it
   to be fixed in the source data.
-* **Assessment scores** are not used to decide who is stuck. Scores on
-  *New Candidate* or *Send Assessment* rows are ignored and listed. I checked
-  whether an earlier sort had moved the score column out of line, and none of
-  2,340 sort orders fixes it. No reordering could: there are 11 blank scores but
-  14 pre-assessment rows. The status is treated as the truth.
+* **Assessment scores** are not trusted as proof that the assessment was done.
+  A score on a *New Candidate* or *Send Assessment* row is a contradiction: either
+  the status is out of date or the score is wrong. Rule (d) asks the hiring manager
+  to resolve it, and the office manager's page lists every case. I checked whether
+  an earlier sort had moved the score column out of line, and none of 2,340 sort
+  orders fixes it. No reordering could: there are 11 blank scores but 14
+  pre-assessment rows. So many of these flags may turn out to be wrong scores.
 
 ## Code layout
 

@@ -183,11 +183,11 @@ class DedupeTests(unittest.TestCase):
         ])
         self.assertIn("conflict-unverified", [i.kind for i in issues])
 
-    def test_pre_assessment_score_ignored(self):
+    def test_pre_assessment_score_kept_and_flagged(self):
         apps, issues = build_applications([rec(2, status=SEND_ASSESSMENT,
                                                when=date(2026, 11, 5), score=72)])
-        self.assertIsNone(apps[0].score)
-        self.assertIn("score-ignored", [i.kind for i in issues])
+        self.assertEqual(apps[0].score, 72)
+        self.assertIn("score-before-assessment", [i.kind for i in issues])
 
     def test_missing_date_flagged(self):
         app = one_app(status=OFFER_SENT, when=None, score=90)
@@ -250,7 +250,24 @@ class RuleTests(unittest.TestCase):
         self.assertEqual([r.id for r, _ in res.matches],
                          ["interview-not-started", "status-stale"])
         self.assertIsNone(res.days)
-        self.assertTrue(all(m.note for _, m in res.matches))
+
+    def test_d_score_before_assessment_flags_immediately(self):
+        for status in (NEW_CANDIDATE, SEND_ASSESSMENT):
+            res = evaluate(one_app(status=status, when=AS_OF, score=72), CTX)
+            self.assertEqual(res.primary.id, "score-before-assessment", status)
+            self.assertEqual(res.matches[0][1].note, "Score on file: 72")
+            self.assertEqual(res.days, 0)
+            self.assertIn("fix the status or have the score removed", res.next_action)
+
+    def test_d_takes_priority_over_stale(self):
+        res = evaluate(one_app(status=SEND_ASSESSMENT, when=self.days_ago(18), score=72), CTX)
+        self.assertEqual([r.id for r, _ in res.matches],
+                         ["score-before-assessment", "status-stale"])
+
+    def test_d_needs_both_score_and_pre_assessment_status(self):
+        self.assertEqual(rule_ids(one_app(status=SEND_ASSESSMENT, when=AS_OF)), [])
+        self.assertEqual(rule_ids(one_app(status=ASSESSMENT_COMPLETED, when=AS_OF, score=72)), [])
+        self.assertEqual(rule_ids(one_app(status=REJECTED, when=AS_OF, score=72)), [])
 
     def test_thresholds_are_configurable(self):
         app = one_app(status=SEND_ASSESSMENT, when=self.days_ago(4))
@@ -348,6 +365,7 @@ class ReportTests(unittest.TestCase):
         ])
         html = render_data_quality(issues, summarize_unassigned(apps, []), "a.csv", CTX)
         self.assertIn("Exact duplicates removed (1)", html)
+        self.assertNotIn("Score recorded before", html)
         self.assertIn("row 47 is an exact copy of row 5", html)
 
 
@@ -361,14 +379,15 @@ EXPECTED_UNASSIGNED = {
     ("Hugo Jessop", "Electrician"): ("a", "c"),
     ("Esme Bellamy", "Electrician"): ("a", "c"),
     ("Luca Dorsey", "Electrician"): ("c",),
-    ("Bruno Castell", "Electrician"): ("c",),
-    ("Hugo Fairbanks", "Electrician"): ("c",),
+    ("Bruno Castell", "Electrician"): ("c", "d"),       # New Candidate, score 64
+    ("Hugo Fairbanks", "Electrician"): ("c", "d"),   # New Candidate, score 85
+    ("Alba Jessop", "Electrician"): ("d",),         # Send Assessment 4 days, score 72
     ("Esme Castell", "Electrician"): ("c",),  # Offer Sent, no date
 }
 EXPECTED_LEAH = {
     ("Kira Ellwood", "Office Assistant"): ("c",),
     ("Paz Dorsey", "Customer Service Rep"): ("b", "c"),  # no date
-    ("Nils Abara", "Office Assistant"): ("c",),
+    ("Nils Abara", "Office Assistant"): ("c", "d"),
     ("Cleo Gallo", "Office Assistant"): ("a",),
     ("Odile Gallo", "Office Assistant"): ("a", "c"),
     ("Paz Gallo", "Customer Service Rep"): ("c",),
@@ -379,8 +398,10 @@ EXPECTED_LEAH = {
     ("Alba Gallo", "Customer Service Rep"): ("c",),
     ("Ines Iqbal", "Office Assistant"): ("a",),
     ("Selma Iqbal", "Office Assistant"): ("c",),
-    ("Alba Castell", "Customer Service Rep"): ("c",),
-    ("Quentin Iqbal", "Office Assistant"): ("c",),  # no date
+    ("Alba Castell", "Customer Service Rep"): ("c", "d"),
+    ("Quentin Iqbal", "Office Assistant"): ("c", "d"),  # no date, score 85
+    ("Teo Jessop", "Office Assistant"): ("d",),         # Send Assessment 1 day, score 72
+    ("Mira Holm", "Customer Service Rep"): ("d",),    # New Candidate 2 days, score 85
 }
 EXPECTED_OWEN = {
     ("Luca Dorsey", "HVAC Technician"): ("b", "c"),  # no date
@@ -433,7 +454,7 @@ class EndToEndTests(unittest.TestCase):
     def test_electrician_flagged_as_fully_unassigned(self):
         u = self.reports["Leah Varga"].unassigned
         self.assertEqual(u.fully_unassigned_jobs, [("Electrician", 10)])
-        self.assertEqual(u.stuck_unassigned, 6)
+        self.assertEqual(u.stuck_unassigned, 7)
         for report in self.reports.values():
             self.assertIn("No Electrician application has a hiring manager",
                           render_report(report))
@@ -446,7 +467,13 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(jobs[3:7], ["HVAC Technician", "Plumber", "HVAC Technician", "Plumber"])
         names = [r.app.name for r in self.reports["Leah Varga"].unassigned_results]
         self.assertEqual(names, ["Esme Bellamy", "Bruno Castell", "Esme Castell", "Luca Dorsey",
-                                 "Hugo Fairbanks", "Hugo Jessop"])
+                                 "Hugo Fairbanks", "Alba Jessop", "Hugo Jessop"])
+
+    def test_score_shown_only_for_status_mismatch(self):
+        html = render_report(self.reports["Leah Varga"])
+        self.assertEqual(html.count("Score on file:"), 8)  # 5 of Leah's + 3 unassigned
+        self.assertIn("Status: Send Assessment<br><b>Score on file: 72</b>", html)
+        self.assertEqual(self.as_map(self.stuck).get(("Teo Holm", "HVAC Technician")), None)
 
     def test_tables_are_sortable(self):
         html = render_report(self.reports["Owen Price"])
@@ -469,9 +496,9 @@ class EndToEndTests(unittest.TestCase):
     def test_page_splits_own_and_unassigned_one_reason_per_row(self):
         html = render_report(self.reports["Owen Price"])
         self.assertIn("Your candidates (8)", html)
-        self.assertIn("Unassigned candidates (6)", html)
-        self.assertEqual(html.count('<td class="why '), 14)  # one reason cell per row
-        self.assertEqual(html.count(' class="unassigned">\n  <td class="candidate"'), 6)
+        self.assertIn("Unassigned candidates (7)", html)
+        self.assertEqual(html.count('<td class="why '), 15)  # one reason cell per row
+        self.assertEqual(html.count(' class="unassigned">\n  <td class="candidate"'), 7)
         self.assertNotIn("Teo Holm", html)  # stuck? no: Offer Sent only 6 days
         # Data issues live on the office manager's page, not here.
         self.assertNotIn("exact copy", html)

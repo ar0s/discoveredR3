@@ -39,6 +39,7 @@ from .normalize import (
     NEW_CANDIDATE,
     OFFER_SENT,
     SEND_ASSESSMENT,
+    PRE_ASSESSMENT_STATUSES,
     TERMINAL_STATUSES,
     sort_name,
 )
@@ -75,7 +76,8 @@ NEXT_ACTIONS: dict[str, str] = {
 
 @dataclass(frozen=True)
 class Match:
-    """Returned by a rule that fires. ``note`` qualifies the match for the reader."""
+    """Returned by a rule that fires. A ``note`` on the row's main reason is shown
+    next to the status, e.g. "Score on file: 72"."""
 
     note: str | None = None
 
@@ -123,18 +125,15 @@ def days_in_status(app: Application, ctx: EvaluationContext) -> int | None:
     return max(0, (ctx.as_of - app.status_date).days)
 
 
-UNKNOWN_DATE_NOTE = "Not verified: no status date, so the time limit could not be checked."
-
-
 def _waiting_longer_than(app: Application, ctx: EvaluationContext, limit: int) -> Match | None:
     """Match if the application has waited more than ``limit`` days.
 
-    A missing date still counts as a match, with a note, so no candidate is
-    hidden just because the data is incomplete.
+    A missing date still counts as a match, so no candidate is hidden just
+    because the data is incomplete. (The page marks those days as unknown.)
     """
     days = days_in_status(app, ctx)
     if days is None:
-        return Match(UNKNOWN_DATE_NOTE)
+        return Match()
     return Match() if days > limit else None
 
 
@@ -187,6 +186,23 @@ def status_stale(app: Application, ctx: EvaluationContext) -> Match | None:
     return _waiting_longer_than(app, ctx, ctx.stale_days)
 
 
+@stuck_rule(
+    id="score-before-assessment",
+    code="d",
+    label="Status may be out of date",
+    description="Has an assessment score, but the status says the assessment isn't done.",
+    color="#D3F0EB", text_color="#0E5A4F",
+    priority=5,  # a contradiction in the data is the first thing to resolve
+    action=lambda app: ("Confirm whether the assessment was done, then fix the status "
+                        "or have the score removed."),
+)
+def score_before_assessment(app: Application, ctx: EvaluationContext) -> Match | None:
+    # No waiting period: either the status or the score is wrong, right now.
+    if app.status in PRE_ASSESSMENT_STATUSES and app.score is not None:
+        return Match(f"Score on file: {app.score}")
+    return None
+
+
 # --------------------------------------------------------------------------
 # Evaluation
 # --------------------------------------------------------------------------
@@ -228,6 +244,3 @@ def find_stuck(apps: list[Application], ctx: EvaluationContext,
     results.sort(key=lambda r: (*sort_name(r.app.name), r.app.job_title.casefold(), r.app.email))
     return results
 
-
-def rules_by_priority(rules: list[StuckRule] | None = None) -> list[StuckRule]:
-    return sorted(RULES if rules is None else rules, key=lambda r: r.priority)

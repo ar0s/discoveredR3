@@ -14,8 +14,8 @@ Rules, applied to each group of rows that share a key:
 
 Then, for the current status:
 
-* a score on a pre-assessment status is ignored (the score column appears
-  misaligned in the source data);
+* a score on a pre-assessment status is kept but flagged: either the status is
+  out of date or the score is wrong. Rule (d) shows it to the hiring manager.
 * missing dates and missing scores are flagged.
 
 Every decision that changes or discards data is recorded as a ``DataIssue``.
@@ -185,12 +185,11 @@ def _resolve_group(group: list[Record]) -> tuple[Application, list[DataIssue]]:
     # Checks on the current status -------------------------------------------
     if app.status in PRE_ASSESSMENT_STATUSES and app.score is not None:
         issues.append(DataIssue(
-            "score-ignored",
-            f"{_label(current)}: has a score ({app.score}) even though the status is "
-            f"\"{app.status}\". The score was ignored.",
+            "score-before-assessment",
+            f"{_label(current)}: has a score ({app.score}) but the status is "
+            f"\"{app.status}\". Either the status is out of date or the score is wrong.",
             (current.row_number,), manager,
         ))
-        app.score = None
 
     if app.status_date is None:
         app.flags.append("Status date missing. Please verify.")

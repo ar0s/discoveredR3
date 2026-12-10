@@ -163,6 +163,8 @@ def _key(report: ManagerReport) -> str:
 def _row(index: int, res: StuckResult) -> str:
     app = res.app
     rule = res.primary  # one reason per row: the most specific one
+    note = res.matches[0][1].note
+    detail = f"Status: {escape(app.status)}" + (f"<br><b>{escape(note)}</b>" if note else "")
     last, first = sort_name(app.name)
     name_key = escape(f"{last}, {first} | {app.job_title.casefold()}")
     why_key = f"{rule.priority:04d} {stage_index(app.status):02d}"  # by reason, then stage
@@ -174,7 +176,7 @@ def _row(index: int, res: StuckResult) -> str:
 <tr data-i="{index}"{' class="unassigned"' if app.is_unassigned else ''}>
   <td class="candidate" data-sort="{name_key}">{escape(app.name)}<br><a href="mailto:{escape(app.email)}">{escape(app.email)}</a></td>
   {job_cell}
-  <td class="why r-{escape(rule.id)}" data-sort="{why_key}">{escape(rule.label)}<small>Status: {escape(app.status)}</small></td>
+  <td class="why r-{escape(rule.id)}" data-sort="{why_key}">{escape(rule.label)}<small>{detail}</small></td>
   <td class="days" data-sort="{days_key}">{days}</td>
   <td>{escape(res.next_action)}</td>
 </tr>"""
@@ -247,7 +249,7 @@ ISSUE_SECTIONS: list[tuple[str, str]] = [
     ("date-missing", "Missing status dates"),
     ("duplicate-removed", "Exact duplicates removed"),
     ("history-collapsed", "Several rows for one application (latest used)"),
-    ("score-ignored", "Scores on candidates who haven't finished the assessment (ignored)"),
+    ("score-before-assessment", "Score recorded before the assessment was completed"),
     ("score-missing", "Missing assessment scores"),
 ]
 

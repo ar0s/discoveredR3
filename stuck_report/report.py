@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 
 from .dedupe import Application
 from .normalize import DataIssue
-from .rules import EvaluationContext, StuckResult, StuckRule, rules_by_priority
+from .rules import RULES, EvaluationContext, StuckResult, StuckRule
 
 #: Report title used when the data names no hiring managers at all.
 UNASSIGNED_ONLY = "Unassigned applications"
@@ -85,7 +85,7 @@ def build_reports(
     source_name: str,
     rules: list[StuckRule] | None = None,
 ) -> list[ManagerReport]:
-    rules = rules_by_priority(rules)
+    rules = list(RULES if rules is None else rules)  # key order: a, b, c, d
     unassigned = summarize_unassigned(apps, stuck)
     managers = sorted({a.hiring_manager for a in apps if a.hiring_manager})
     if not managers:
