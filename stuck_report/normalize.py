@@ -13,8 +13,10 @@ trust their inputs:
 from __future__ import annotations
 
 import csv
+import io
 import re
-from dataclasses import dataclass
+from collections import Counter, defaultdict
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from pathlib import Path
 
@@ -90,13 +92,17 @@ def parse_date(raw: str | None) -> date | None:
 
 
 def parse_score(raw: str | None) -> int | None:
+    """Parse a score like "85" or "85.0". Blank, non-numeric, NaN or infinite -> ``None``."""
     text = clean(raw)
     if not text:
         return None
     try:
-        return int(float(text))
+        value = float(text)
     except ValueError:
         return None
+    if value != value or value in (float("inf"), float("-inf")):  # NaN or infinite
+        return None
+    return int(value)
 
 
 # --------------------------------------------------------------------------
@@ -160,7 +166,16 @@ class DataIssue:
 # Loading
 # --------------------------------------------------------------------------
 
-#: Expected CSV headers, mapped to Record field names.
+
+class InputError(Exception):
+    """The input file can't be used at all (missing, empty, wrong columns...).
+
+    The message is written for the person running the program, not a developer.
+    """
+
+
+#: Expected CSV headers, mapped to Record field names. Headers in the file are
+#: matched ignoring case and extra spaces.
 COLUMNS = {
     "Candidate Name": "name",
     "Email": "email",
@@ -172,62 +187,205 @@ COLUMNS = {
 }
 
 
+def _header_key(text: str | None) -> str:
+    return clean(text).casefold()
+
+
+def _read_text(path: Path) -> tuple[str, DataIssue | None]:
+    """Read the file as UTF-8, falling back to Windows-1252 (common for Excel exports)."""
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        raise InputError(f"{path}: file not found.") from None
+    except IsADirectoryError:
+        raise InputError(f"{path}: is a folder, not a CSV file.") from None
+    except OSError as exc:
+        raise InputError(f"{path}: can't be read ({exc.strerror or exc}).") from None
+    try:
+        return data.decode("utf-8-sig"), None
+    except UnicodeDecodeError:
+        return data.decode("cp1252", errors="replace"), DataIssue(
+            "encoding",
+            f"{path.name} is not UTF-8, so it was read as Windows-1252 (Excel's usual "
+            f"encoding). Check accented names; if any look wrong, re-save the file as "
+            f"\"CSV UTF-8\".",
+            is_global=True,
+        )
+
+
 def load_records(path: str | Path) -> tuple[list[Record], list[DataIssue]]:
-    """Read and normalize the CSV. Rows that cannot be used become issues."""
+    """Read and normalize the CSV. Rows that cannot be used become issues.
+
+    Raises ``InputError`` if the file as a whole can't be used.
+    """
+    path = Path(path)
+    text, encoding_issue = _read_text(path)
     records: list[Record] = []
-    issues: list[DataIssue] = []
+    issues: list[DataIssue] = [encoding_issue] if encoding_issue else []
 
-    with open(path, newline="", encoding="utf-8-sig") as fh:
-        reader = csv.DictReader(fh)
-        missing = [c for c in COLUMNS if c not in (reader.fieldnames or [])]
+    if not text.strip():
+        raise InputError(f"{path}: the file is empty.")
+
+    reader = csv.reader(io.StringIO(text, newline=""))
+    prev_end = 0  # last line of the previous record
+    try:
+        header = next((row for row in reader if any(cell.strip() for cell in row)), None)
+        if header is None:
+            raise InputError(f"{path}: the file has no header row.")
+        positions = {_header_key(h): i for i, h in reversed(list(enumerate(header)))}
+        missing = [c for c in COLUMNS if _header_key(c) not in positions]
         if missing:
-            raise ValueError(f"{path}: missing expected column(s): {', '.join(missing)}")
+            found = ", ".join(repr(clean(h)) for h in header if clean(h)) or "none"
+            raise InputError(
+                f"{path}: missing column(s) {', '.join(missing)}. "
+                f"Columns found: {found}."
+            )
+        index = {field: positions[_header_key(col)] for col, field in COLUMNS.items()}
+        width = len(header)
 
-        for line_no, row in enumerate(reader, start=2):
-            name = clean(row["Candidate Name"])
-            email = clean(row["Email"]).lower()
-            job = clean(row["Job Title"])
-            manager = clean(row["Hiring Manager"]) or None
-            raw_status = clean(row["Status"])
-            raw_date = clean(row["Status Date"])
-
-            if not (name and email and job):
-                issues.append(DataIssue(
-                    "row-incomplete",
-                    f"Row {line_no} is missing a name, email or job title, so it was skipped.",
-                    (line_no,), manager,
-                ))
-                continue
-
-            status = normalize_status(raw_status)
-            if status is None:
-                issues.append(DataIssue(
-                    "status-unrecognized",
-                    f"{name} ({job}): status {raw_status!r} is not a known pipeline "
-                    f"status, so the row was skipped. Please correct it.",
-                    (line_no,), manager,
-                ))
-                continue
-
-            status_date = parse_date(raw_date)
-            if raw_date and status_date is None:
-                issues.append(DataIssue(
-                    "date-unparseable",
-                    f"{name} ({job}): status date {raw_date!r} is not in a recognized "
-                    f"format, so it was treated as missing.",
-                    (line_no,), manager,
-                ))
-
-            records.append(Record(
-                row_number=line_no,
-                name=name,
-                email=email,
-                job_title=job,
-                hiring_manager=manager,
-                status=status,
-                status_date=status_date,
-                score=parse_score(row["Assessment Score"]),
-                raw_date=raw_date,
-            ))
+        prev_end = reader.line_num
+        for row in reader:
+            line_no, end_line = prev_end + 1, reader.line_num  # a quoted value can span lines
+            prev_end = end_line
+            if not any(cell.strip() for cell in row):
+                continue  # blank line
+            records_or_issue = _parse_row(row, index, width, line_no, end_line)
+            for item in records_or_issue:
+                (records if isinstance(item, Record) else issues).append(item)
+    except csv.Error as exc:
+        raise InputError(
+            f"{path}: the file isn't valid CSV ({exc}). This is usually an unmatched "
+            f"quote mark; check line {prev_end + 1}."
+        ) from None
 
     return records, issues
+
+
+def _parse_row(row: list[str], index: dict[str, int], width: int,
+               line_no: int, end_line: int) -> list[Record | DataIssue]:
+    out: list[Record | DataIssue] = []
+
+    def get(field: str) -> str:
+        i = index[field]
+        return row[i] if i < len(row) else ""
+
+    name = clean(get("name"))
+    email = clean(get("email")).lower()
+    job = clean(get("job_title"))
+    manager = clean(get("hiring_manager")) or None
+    raw_status = clean(get("status"))
+    raw_date = clean(get("status_date"))
+    raw_score = clean(get("score"))
+    who = f"{name} ({job})" if name and job else f"Line {line_no}"
+
+    if any("\n" in cell or "\r" in cell for cell in row):
+        out.append(DataIssue(
+            "row-malformed",
+            f"Lines {line_no}-{end_line} were read as one row because a value contains a "
+            f"line break. This usually means an unmatched quote mark, which merges "
+            f"rows together. Please check line {line_no}.",
+            (line_no,), manager,
+        ))
+    elif len(row) != width:
+        out.append(DataIssue(
+            "row-malformed",
+            f"{who}: line {line_no} has {len(row)} values but the header has {width}. "
+            + ("The missing values were treated as blank." if len(row) < width
+               else "The extra values were ignored."),
+            (line_no,), manager,
+        ))
+
+    if not (name and email and job):
+        out.append(DataIssue(
+            "row-incomplete",
+            f"Line {line_no} is missing a name, email or job title, so it was skipped.",
+            (line_no,), manager,
+        ))
+        return out
+
+    status = normalize_status(raw_status)
+    if status is None:
+        problem = "has no status" if not raw_status else (
+            f"has status {raw_status[:60]!r}, which is not a known pipeline status")
+        out.append(DataIssue(
+            "status-unrecognized",
+            f"{who}: line {line_no} {problem}, so the row was skipped. Please correct it.",
+            (line_no,), manager,
+        ))
+        return out
+
+    status_date = parse_date(raw_date)
+    if raw_date and status_date is None:
+        out.append(DataIssue(
+            "date-unparseable",
+            f"{who}: status date {raw_date!r} is not in a recognized format, so it was "
+            f"treated as missing.",
+            (line_no,), manager,
+        ))
+
+    score = parse_score(raw_score)
+    if raw_score and score is None:
+        out.append(DataIssue(
+            "score-unparseable",
+            f"{who}: assessment score {raw_score!r} is not a number, so it was ignored.",
+            (line_no,), manager,
+        ))
+
+    out.append(Record(
+        row_number=line_no,
+        name=name,
+        email=email,
+        job_title=job,
+        hiring_manager=manager,
+        status=status,
+        status_date=status_date,
+        score=score,
+        raw_date=raw_date,
+    ))
+    return out
+
+
+# --------------------------------------------------------------------------
+# Hiring manager names
+# --------------------------------------------------------------------------
+
+
+def manager_key(name: str) -> str:
+    """Names that differ only in case, spacing or punctuation compare equal."""
+    return re.sub(r"[^0-9a-z]+", "", name.casefold()) or name.casefold()
+
+
+def unify_manager_names(records: list[Record]) -> tuple[list[Record], list[DataIssue]]:
+    """Treat "Leah Varga", "leah varga" and "Leah-Varga" as one manager (the most common spelling).
+
+    Without this, each spelling would get its own report, and those reports would
+    share a file name, so one would overwrite the other.
+    """
+    spellings: dict[str, Counter] = defaultdict(Counter)
+    for rec in records:
+        if rec.hiring_manager:
+            spellings[manager_key(rec.hiring_manager)][rec.hiring_manager] += 1
+
+    canonical: dict[str, str] = {}
+    issues: list[DataIssue] = []
+    for counts in spellings.values():
+        # Most common spelling wins; ties go to the alphabetically first.
+        best = min(counts, key=lambda s: (-counts[s], s))
+        for spelling in counts:
+            canonical[spelling] = best
+        if len(counts) > 1:
+            variants = ", ".join(f"\"{s}\" ({n})" for s, n in counts.most_common())
+            issues.append(DataIssue(
+                "manager-spelling",
+                f"The hiring manager is written in different ways: {variants}. They were "
+                f"treated as one person, \"{best}\". Please make the spelling consistent.",
+                hiring_manager=best,
+            ))
+
+    unified = [
+        replace(rec, hiring_manager=canonical[rec.hiring_manager])
+        if rec.hiring_manager and canonical[rec.hiring_manager] != rec.hiring_manager
+        else rec
+        for rec in records
+    ]
+    return unified, issues

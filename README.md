@@ -84,6 +84,33 @@ office manager's **`data_quality_notes.html`**.
   orders fixes it. No reordering could: there are 11 blank scores but 14
   pre-assessment rows. So many of these flags may turn out to be wrong scores.
 
+## Bad input and large files
+
+| Input | What happens |
+|---|---|
+| Missing file, a folder, empty or whitespace-only file, wrong columns | One-line `error:` message, nothing written, exit code **2** |
+| Header only, or no usable rows | `warning:` message; only `data_quality_notes.html` is written; exit code **1** |
+| Output folder can't be written | `error:` message, exit code **2** |
+| Headers in another case, with extra spaces, in another order, or extra columns | Accepted |
+| Not UTF-8 (e.g. an Excel export) | Read as Windows-1252 and noted on the data-quality page |
+| Rows with too few or too many values | Used (missing values treated as blank) and noted |
+| An unmatched quote mark | The merged lines are noted. If it swallows a large part of the file, it's an `error:` that names the line to check |
+| Blank rows, including `,,,,,,` | Skipped |
+| Scores like `abc`, `inf` or `nan` | Ignored and noted |
+| `Leah Varga` / `leah varga` / `Leah-Varga` | Treated as one hiring manager (the most common spelling) and noted, so no report overwrites another |
+
+Exit code **0** means the reports were written.
+
+**Size.** The whole file is held in memory, and time grows in proportion to its
+size. On the test machine, 10,000 rows took 0.7 s and 36 MB; 100,000 rows took
+5 s and 210 MB. In the browser, a manager page with about 650 rows sorts in about
+70 ms per click. A single manager with 12,000 stuck rows still works but takes about
+1 s per sort and to open, almost all of it the browser laying out the table. If
+pages that big become normal, the next step would be splitting or paging them.
+
+**Old output files** are not removed. If a manager disappears from the data, their
+old page stays in the output folder, so clear the folder between runs.
+
 ## Code layout
 
 ```

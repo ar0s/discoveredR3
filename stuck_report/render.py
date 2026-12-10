@@ -82,33 +82,40 @@ th[aria-sort] {{ background:#e3e7eb; }}
 #: and empty values (unknown days) always go last. Ties keep the original order
 #: (last name, first name), which is stored in ``data-i`` on each row.
 SORT_SCRIPT = """
-document.querySelectorAll("table.sortable").forEach(function (table) {
-  var tbody = table.tBodies[0];
-  var headers = Array.prototype.slice.call(table.tHead.rows[0].cells);
-  headers.forEach(function (th, col) {
-    th.querySelector("button").addEventListener("click", function () {
-      var asc = th.getAttribute("aria-sort") !== "ascending";
-      headers.forEach(function (h) { h.removeAttribute("aria-sort"); });
-      th.setAttribute("aria-sort", asc ? "ascending" : "descending");
-      var numeric = th.dataset.type === "number";
-      var key = function (row) {
-        var cell = row.cells[col];
-        return cell.dataset.sort !== undefined ? cell.dataset.sort : cell.textContent.trim();
-      };
-      var rows = Array.prototype.slice.call(tbody.rows);
-      rows.sort(function (a, b) {
-        var x = key(a), y = key(b), cmp;
-        if (numeric && (x === "" || y === "")) {
-          cmp = (x === "") - (y === "");          // unknown last, either direction
-          return cmp || a.dataset.i - b.dataset.i;
-        }
-        cmp = numeric ? x - y : x.localeCompare(y, undefined, {numeric: true, sensitivity: "base"});
-        return (asc ? cmp : -cmp) || a.dataset.i - b.dataset.i;
+(function () {
+  var collator = new Intl.Collator(undefined, {numeric: true, sensitivity: "base"});
+  document.querySelectorAll("table.sortable").forEach(function (table) {
+    var tbody = table.tBodies[0];
+    var headers = Array.prototype.slice.call(table.tHead.rows[0].cells);
+    headers.forEach(function (th, col) {
+      th.querySelector("button").addEventListener("click", function () {
+        var asc = th.getAttribute("aria-sort") !== "ascending";
+        headers.forEach(function (h) { h.removeAttribute("aria-sort"); });
+        th.setAttribute("aria-sort", asc ? "ascending" : "descending");
+        var numeric = th.dataset.type === "number";
+        // Read each row's key once (fast even for thousands of rows).
+        var items = Array.prototype.map.call(tbody.rows, function (row) {
+          var cell = row.cells[col];
+          var key = cell.dataset.sort !== undefined ? cell.dataset.sort : cell.textContent.trim();
+          return {row: row, i: +row.dataset.i, blank: key === "", key: numeric ? +key : key};
+        });
+        items.sort(function (a, b) {
+          var cmp;
+          if (numeric && (a.blank || b.blank)) {
+            cmp = a.blank - b.blank;               // unknown last, either direction
+          } else {
+            cmp = numeric ? a.key - b.key : collator.compare(a.key, b.key);
+            if (!asc) cmp = -cmp;
+          }
+          return cmp || a.i - b.i;                 // ties keep last-name order
+        });
+        var frag = document.createDocumentFragment();
+        items.forEach(function (item) { frag.appendChild(item.row); });
+        tbody.appendChild(frag);
       });
-      rows.forEach(function (row) { tbody.appendChild(row); });
     });
   });
-});
+})();
 """
 
 
@@ -239,6 +246,9 @@ def render_report(report: ManagerReport, generated_at: datetime | None = None) -
 
 #: How each data-issue kind is presented, in display order.
 ISSUE_SECTIONS: list[tuple[str, str]] = [
+    ("encoding", "File encoding"),
+    ("row-malformed", "Malformed rows"),
+    ("manager-spelling", "Hiring manager spelled different ways"),
     ("invalid-transition-dropped", "Rows dropped as bad data (\"New Candidate\" after a later stage)"),
     ("conflict-unverified", "Conflicting rows that need checking"),
     ("manager-conflict", "Conflicting hiring managers"),
@@ -250,6 +260,7 @@ ISSUE_SECTIONS: list[tuple[str, str]] = [
     ("duplicate-removed", "Exact duplicates removed"),
     ("history-collapsed", "Several rows for one application (latest used)"),
     ("score-before-assessment", "Score recorded before the assessment was completed"),
+    ("score-unparseable", "Unreadable assessment scores"),
     ("score-missing", "Missing assessment scores"),
 ]
 

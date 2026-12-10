@@ -11,7 +11,7 @@ from datetime import date
 from pathlib import Path
 
 from stuck_report import rules as rules_mod
-from stuck_report.cli import main
+from stuck_report.cli import _unique_filenames, main
 from stuck_report.dedupe import build_applications
 from stuck_report.normalize import (
     ASSESSMENT_COMPLETED,
@@ -22,9 +22,12 @@ from stuck_report.normalize import (
     REJECTED,
     SEND_ASSESSMENT,
     Record,
+    InputError,
     load_records,
     normalize_status,
+    unify_manager_names,
     parse_date,
+    parse_score,
     sort_name,
 )
 from stuck_report.render import render_data_quality, render_report
@@ -58,6 +61,27 @@ def write_csv(rows) -> Path:
         w.writerow(HEADER)
         w.writerows(rows)
     return Path(tmp.name)
+
+
+def write_raw(data: bytes) -> Path:
+    tmp = tempfile.NamedTemporaryFile("wb", suffix=".csv", delete=False)
+    with tmp:
+        tmp.write(data)
+    return Path(tmp.name)
+
+
+HEADER_LINE = ",".join(HEADER).encode()
+ROW = b"Al Bo,al@x.com,Plumber,Leah Varga,Send Assessment,2026-11-01,"
+
+
+def run_cli(path, *extra):
+    """Run the CLI quietly. Returns (exit code, stderr text, files written)."""
+    out = Path(tempfile.mkdtemp())
+    err = io.StringIO()
+    from contextlib import redirect_stderr
+    with redirect_stdout(io.StringIO()), redirect_stderr(err):
+        code = main([str(path), "--as-of", "2026-11-30", "--out-dir", str(out), *extra])
+    return code, err.getvalue(), sorted(p.name for p in out.iterdir())
 
 
 def one_app(**kw):
@@ -113,11 +137,150 @@ class LoadRecordsTests(unittest.TestCase):
                          ("c.d@example.com", None, NEW_CANDIDATE, None, 70))
 
     def test_missing_column_is_an_error(self):
-        tmp = tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False)
-        with tmp:
-            tmp.write("Candidate Name,Email\n")
-        with self.assertRaises(ValueError):
-            load_records(tmp.name)
+        with self.assertRaisesRegex(InputError, "missing column.*Columns found: 'Candidate Name', 'Email'"):
+            load_records(write_raw(b"Candidate Name,Email\n"))
+
+
+# --------------------------------------------------------------------------
+# Blank, malformed and unusual input
+# --------------------------------------------------------------------------
+
+
+class RobustInputTests(unittest.TestCase):
+    def test_empty_and_whitespace_files(self):
+        for data in (b"", b"\n\n  \n", b"\xef\xbb\xbf"):
+            with self.assertRaisesRegex(InputError, "empty"):
+                load_records(write_raw(data))
+
+    def test_missing_file_and_folder(self):
+        with self.assertRaisesRegex(InputError, "file not found"):
+            load_records("/nonexistent/applicants.csv")
+        with self.assertRaisesRegex(InputError, "is a folder"):
+            load_records(tempfile.mkdtemp())
+
+    def test_header_only_and_blank_rows_give_no_records(self):
+        # ",,,,,," is how spreadsheets save an empty row: skipped like a blank line.
+        for data in (HEADER_LINE + b"\n", HEADER_LINE + b"\n\n\n", HEADER_LINE + b"\n,,,,,,\n"):
+            records, issues = load_records(write_raw(data))
+            self.assertEqual((records, issues), ([], []))
+        records, issues = load_records(write_raw(HEADER_LINE + b"\n,,Plumber,,,,\n"))
+        self.assertEqual(records, [])
+        self.assertEqual([i.kind for i in issues], ["row-incomplete"])
+
+    def test_headers_matched_ignoring_case_spacing_order_and_extras(self):
+        data = (b"\xef\xbb\xbf  status ,CANDIDATE NAME,Extra,email,job title,Hiring Manager,"
+                b"Status Date,Assessment Score\r\n"
+                b"Send Assessment,Al Bo,zzz,al@x.com,Plumber,Leah Varga,2026-11-01,\r\n")
+        records, issues = load_records(write_raw(data))
+        self.assertEqual(issues, [])
+        self.assertEqual((records[0].name, records[0].status, records[0].hiring_manager),
+                         ("Al Bo", SEND_ASSESSMENT, "Leah Varga"))
+
+    def test_ragged_rows_flagged(self):
+        data = HEADER_LINE + b"\nAl Bo,al@x.com,Plumber,Leah Varga,Send Assessment\n" + ROW + b",X,Y\n"
+        records, issues = load_records(write_raw(data))
+        self.assertEqual(len(records), 2)  # short row: missing date/score treated as blank
+        self.assertIsNone(records[0].status_date)
+        messages = [i.message for i in issues if i.kind == "row-malformed"]
+        self.assertIn("line 2 has 5 values but the header has 7. The missing values", messages[0])
+        self.assertIn("line 3 has 9 values but the header has 7. The extra values", messages[1])
+
+    def test_short_row_without_status_is_explained(self):
+        records, issues = load_records(write_raw(HEADER_LINE + b"\nAl Bo,al@x.com,Plumber\n"))
+        self.assertEqual(records, [])
+        self.assertIn("line 2 has no status", issues[-1].message)
+
+    def test_unmatched_quote_flagged_with_starting_line(self):
+        data = (HEADER_LINE + b"\n" + ROW.replace(b",Send", b',"Send') + b"\n" + ROW + b"\n")
+        records, issues = load_records(write_raw(data))
+        self.assertEqual(records, [])
+        self.assertIn("Lines 2-3 were read as one row", issues[0].message)
+
+    def test_unmatched_quote_in_huge_file_is_a_clear_error(self):
+        rows = [ROW.replace(b"Al Bo", f"P{i} Q".encode()) for i in range(6000)]
+        rows[3] = rows[3].replace(b",Send", b',"Send')
+        data = HEADER_LINE + b"\n" + b"\n".join(rows) + b"\n"
+        with self.assertRaisesRegex(InputError, "unmatched quote mark; check line 5"):
+            load_records(write_raw(data))
+
+    def test_windows_1252_file_is_read(self):
+        data = HEADER_LINE + b"\nJos\xe9 Pe\xf1a,j@x.com,Plumber,Leah Varga,Send Assessment,2026-11-01,\n"
+        records, issues = load_records(write_raw(data))
+        self.assertEqual(records[0].name, "José Peña")
+        self.assertEqual([i.kind for i in issues], ["encoding"])
+        self.assertTrue(issues[0].is_global)
+
+    def test_odd_scores_never_crash(self):
+        for raw, expected in (("inf", None), ("-inf", None), ("nan", None), ("abc", None),
+                              ("85.0", 85), (" 72 ", 72), ("1e2", 100)):
+            self.assertEqual(parse_score(raw), expected, raw)
+        records, issues = load_records(write_raw(HEADER_LINE + b"\n" + ROW + b"inf\n"))
+        self.assertIsNone(records[0].score)
+        self.assertEqual([i.kind for i in issues], ["score-unparseable"])
+
+    def test_manager_spellings_unified(self):
+        recs = [rec(2, name="A A", manager="Leah Varga"), rec(3, name="B B", manager="leah varga"),
+                rec(4, name="C C", manager="Leah-Varga"), rec(5, name="D D", manager="Leah Varga"),
+                rec(6, name="E E", manager=None), rec(7, name="F F", manager="Owen Price")]
+        unified, issues = unify_manager_names(recs)
+        self.assertEqual([r.hiring_manager for r in unified],
+                         ["Leah Varga", "Leah Varga", "Leah Varga", "Leah Varga", None, "Owen Price"])
+        self.assertEqual(len(issues), 1)
+        self.assertIn('"Leah Varga" (2)', issues[0].message)
+
+    def test_unique_filenames(self):
+        self.assertEqual(_unique_filenames(["!!!", "???", "Leah Varga"]),
+                         ["stuck_candidates_report.html", "stuck_candidates_report_2.html",
+                          "stuck_candidates_leah_varga.html"])
+
+    def test_cli_exit_codes(self):
+        code, err, files = run_cli(write_raw(b""))
+        self.assertEqual((code, files), (2, []))
+        self.assertIn("error:", err)
+        self.assertNotIn("Traceback", err)
+
+        code, err, files = run_cli(write_raw(HEADER_LINE + b"\n"))
+        self.assertEqual((code, files), (1, ["data_quality_notes.html"]))
+        self.assertIn("no usable applications", err)
+
+        code, err, files = run_cli(write_raw(HEADER_LINE + b"\n" + ROW + b"\n"))
+        self.assertEqual((code, files), (0, ["data_quality_notes.html",
+                                             "stuck_candidates_leah_varga.html"]))
+
+    def test_cli_unwritable_output(self):
+        not_a_dir = write_raw(b"x")  # a file where the output folder should be
+        err = io.StringIO()
+        from contextlib import redirect_stderr
+        with redirect_stdout(io.StringIO()), redirect_stderr(err):
+            code = main([str(SAMPLE_CSV), "--out-dir", str(not_a_dir)])
+        self.assertEqual(code, 2)
+        self.assertIn("can't write to", err.getvalue())
+
+
+class ScaleTests(unittest.TestCase):
+    def test_ten_thousand_rows(self):
+        """10K messy rows run end to end in well under the time a person would notice."""
+        import random
+        import time
+        rnd = random.Random(1)
+        jobs = [("Plumber", "Owen Price"), ("Electrician", ""), ("Office Assistant", "Leah Varga")]
+        statuses = ["New candidate", "Send Assessment", "Assessment Completed",
+                    "Interview Requested", "Interview Scheduled", "Offer Sent", "Rejected"]
+        lines = [",".join(HEADER)]
+        for i in range(10_000):
+            job, mgr = rnd.choice(jobs)
+            d = date(2026, 10, 1).toordinal() + rnd.randint(0, 60)
+            ds = date.fromordinal(d).strftime(rnd.choice(["%Y-%m-%d", "%d %b %Y", "%m/%d/%Y"]))
+            lines.append(f"First{i % 500} Last{i % 700},p{i % 4000}@x.com,{job},{mgr},"
+                         f"{rnd.choice(statuses)},{ds},{rnd.choice(['', '72', '85'])}")
+        path = write_raw(("\n".join(lines) + "\n").encode())
+        start = time.perf_counter()
+        code, err, files = run_cli(path)
+        elapsed = time.perf_counter() - start
+        self.assertEqual(code, 0, err)
+        self.assertEqual(files, ["data_quality_notes.html", "stuck_candidates_leah_varga.html",
+                                 "stuck_candidates_owen_price.html"])
+        self.assertLess(elapsed, 20)  # ~1 s in practice; generous bound for slow machines
 
 
 # --------------------------------------------------------------------------
