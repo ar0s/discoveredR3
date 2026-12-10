@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+# Real applicant data and the reports made from it stay local.
+applicants.csv
+output/

@@ -1,0 +1,441 @@
+"""Tests for the stuck_report package. Run with: python3 -m unittest -v"""
+
+from __future__ import annotations
+
+import csv
+import io
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from datetime import date
+from pathlib import Path
+
+from stuck_report import rules as rules_mod
+from stuck_report.cli import main
+from stuck_report.dedupe import build_applications
+from stuck_report.normalize import (
+    ASSESSMENT_COMPLETED,
+    INTERVIEW_REQUESTED,
+    INTERVIEW_SCHEDULED,
+    NEW_CANDIDATE,
+    OFFER_SENT,
+    REJECTED,
+    SEND_ASSESSMENT,
+    Record,
+    load_records,
+    normalize_status,
+    parse_date,
+)
+from stuck_report.render import render_report
+from stuck_report.report import build_reports, report_filename, summarize_unassigned
+from stuck_report.rules import (
+    EvaluationContext,
+    Match,
+    StuckRule,
+    evaluate,
+    find_stuck,
+)
+
+ROOT = Path(__file__).resolve().parent.parent
+SAMPLE_CSV = ROOT / "tests" / "data" / "sample_applicants.csv"  # invented names
+AS_OF = date(2026, 11, 30)
+CTX = EvaluationContext(as_of=AS_OF)
+HEADER = ["Candidate Name", "Email", "Job Title", "Hiring Manager", "Status",
+          "Status Date", "Assessment Score"]
+
+
+def rec(row, name="Ann Doe", job="Plumber", status=NEW_CANDIDATE, when=None,
+        manager="Owen Price", score=None) -> Record:
+    return Record(row, name, f"{name.lower().replace(' ', '.')}@example.com", job,
+                  manager, status, when, score)
+
+
+def write_csv(rows) -> Path:
+    tmp = tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False, newline="")
+    with tmp:
+        w = csv.writer(tmp)
+        w.writerow(HEADER)
+        w.writerows(rows)
+    return Path(tmp.name)
+
+
+def one_app(**kw):
+    apps, _ = build_applications([rec(2, **kw)])
+    return apps[0]
+
+
+# --------------------------------------------------------------------------
+# normalize
+# --------------------------------------------------------------------------
+
+
+class ParseDateTests(unittest.TestCase):
+    def test_all_source_formats(self):
+        for text in ("2026-11-12", "12 Nov 2026", "11/12/2026", "12 November 2026"):
+            self.assertEqual(parse_date(text), date(2026, 11, 12), text)
+
+    def test_slash_dates_are_month_first(self):
+        self.assertEqual(parse_date("11/30/2026"), date(2026, 11, 30))
+        self.assertIsNone(parse_date("30/11/2026"))
+
+    def test_blank_and_garbage(self):
+        self.assertIsNone(parse_date(""))
+        self.assertIsNone(parse_date("   "))
+        self.assertIsNone(parse_date("next tuesday"))
+
+    def test_surrounding_whitespace(self):
+        self.assertEqual(parse_date("  2026-11-01 "), date(2026, 11, 1))
+
+
+class NormalizeStatusTests(unittest.TestCase):
+    def test_casing_is_made_consistent(self):
+        for raw in ("New candidate", "new CANDIDATE", "  New   Candidate "):
+            self.assertEqual(normalize_status(raw), NEW_CANDIDATE)
+
+    def test_unknown_status(self):
+        self.assertIsNone(normalize_status("Hired"))
+
+
+class LoadRecordsTests(unittest.TestCase):
+    def test_bad_rows_become_issues_not_crashes(self):
+        path = write_csv([
+            ["A B", "a.b@example.com", "Plumber", "", "Hired", "2026-11-01", ""],
+            ["", "x@example.com", "Plumber", "", "Rejected", "", ""],
+            ["C D", "C.D@Example.com", "Plumber", " ", "new candidate", "someday", "70"],
+        ])
+        records, issues = load_records(path)
+        self.assertEqual([i.kind for i in issues],
+                         ["status-unrecognized", "row-incomplete", "date-unparseable"])
+        self.assertEqual(len(records), 1)
+        r = records[0]
+        self.assertEqual((r.email, r.hiring_manager, r.status, r.status_date, r.score),
+                         ("c.d@example.com", None, NEW_CANDIDATE, None, 70))
+
+    def test_missing_column_is_an_error(self):
+        tmp = tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False)
+        with tmp:
+            tmp.write("Candidate Name,Email\n")
+        with self.assertRaises(ValueError):
+            load_records(tmp.name)
+
+
+# --------------------------------------------------------------------------
+# dedupe
+# --------------------------------------------------------------------------
+
+
+class DedupeTests(unittest.TestCase):
+    def test_exact_duplicate_removed(self):
+        d = date(2026, 11, 12)
+        apps, issues = build_applications([rec(5, status=SEND_ASSESSMENT, when=d),
+                                           rec(47, status=SEND_ASSESSMENT, when=d)])
+        self.assertEqual(len(apps), 1)
+        self.assertEqual(apps[0].source_rows, (5, 47))
+        self.assertEqual([i.kind for i in issues], ["duplicate-removed"])
+
+    def test_late_new_candidate_dropped(self):
+        # Like Teo Holm / HVAC: Offer Sent 11/24, then New Candidate 11/30.
+        apps, issues = build_applications([
+            rec(24, status=NEW_CANDIDATE, when=date(2026, 11, 30), score=85),
+            rec(25, status=OFFER_SENT, when=date(2026, 11, 24), score=85),
+        ])
+        self.assertEqual(apps[0].status, OFFER_SENT)
+        self.assertEqual(apps[0].current_row, 25)
+        self.assertIn("invalid-transition-dropped", [i.kind for i in issues])
+
+    def test_new_candidate_after_rejection_is_reapplication(self):
+        apps, issues = build_applications([
+            rec(2, status=REJECTED, when=date(2026, 10, 1)),
+            rec(3, status=NEW_CANDIDATE, when=date(2026, 11, 20)),
+        ])
+        self.assertEqual(apps[0].status, NEW_CANDIDATE)
+        self.assertNotIn("invalid-transition-dropped", [i.kind for i in issues])
+
+    def test_earliest_new_candidate_is_kept_and_latest_wins(self):
+        apps, issues = build_applications([
+            rec(2, status=NEW_CANDIDATE, when=date(2026, 11, 1)),
+            rec(3, status=SEND_ASSESSMENT, when=date(2026, 11, 5)),
+        ])
+        self.assertEqual(apps[0].status, SEND_ASSESSMENT)
+        self.assertEqual([i.kind for i in issues], ["history-collapsed"])
+
+    def test_different_jobs_are_different_applications(self):
+        apps, _ = build_applications([
+            rec(2, job="Plumber", manager="Owen Price"),
+            rec(3, job="Electrician", manager=None),
+        ])
+        self.assertEqual(len(apps), 2)
+        self.assertEqual(sorted(a.is_unassigned for a in apps), [False, True])
+
+    def test_manager_filled_from_other_row(self):
+        apps, issues = build_applications([
+            rec(2, status=NEW_CANDIDATE, when=date(2026, 11, 1), manager="Leah Varga"),
+            rec(3, status=SEND_ASSESSMENT, when=date(2026, 11, 5), manager=None),
+        ])
+        self.assertEqual(apps[0].hiring_manager, "Leah Varga")
+        self.assertIn("manager-filled", [i.kind for i in issues])
+
+    def test_conflict_with_missing_date_is_flagged(self):
+        _, issues = build_applications([
+            rec(2, status=SEND_ASSESSMENT, when=None),
+            rec(3, status=ASSESSMENT_COMPLETED, when=date(2026, 11, 5)),
+        ])
+        self.assertIn("conflict-unverified", [i.kind for i in issues])
+
+    def test_pre_assessment_score_ignored(self):
+        apps, issues = build_applications([rec(2, status=SEND_ASSESSMENT,
+                                               when=date(2026, 11, 5), score=72)])
+        self.assertIsNone(apps[0].score)
+        self.assertIn("score-ignored", [i.kind for i in issues])
+
+    def test_missing_date_flagged(self):
+        app = one_app(status=OFFER_SENT, when=None, score=90)
+        self.assertTrue(app.flags)
+
+
+# --------------------------------------------------------------------------
+# rules
+# --------------------------------------------------------------------------
+
+
+def rule_ids(app, ctx=CTX):
+    res = evaluate(app, ctx)
+    return [r.id for r, _ in res.matches] if res else []
+
+
+class RuleTests(unittest.TestCase):
+    def days_ago(self, n):
+        return date.fromordinal(AS_OF.toordinal() - n)
+
+    def test_a_respects_one_day_grace(self):
+        self.assertEqual(rule_ids(one_app(status=ASSESSMENT_COMPLETED, when=self.days_ago(1))), [])
+        self.assertEqual(rule_ids(one_app(status=ASSESSMENT_COMPLETED, when=self.days_ago(2))),
+                         ["assessment-no-followup"])
+
+    def test_b_respects_one_day_grace(self):
+        self.assertEqual(rule_ids(one_app(status=INTERVIEW_REQUESTED, when=self.days_ago(1))), [])
+        self.assertEqual(rule_ids(one_app(status=INTERVIEW_REQUESTED, when=self.days_ago(2))),
+                         ["interview-not-started"])
+
+    def test_c_is_more_than_seven_days(self):
+        self.assertEqual(rule_ids(one_app(status=SEND_ASSESSMENT, when=self.days_ago(7))), [])
+        self.assertEqual(rule_ids(one_app(status=SEND_ASSESSMENT, when=self.days_ago(8))),
+                         ["status-stale"])
+
+    def test_specific_rule_is_primary_when_both_apply(self):
+        res = evaluate(one_app(status=ASSESSMENT_COMPLETED, when=self.days_ago(10)), CTX)
+        self.assertEqual([r.id for r, _ in res.matches],
+                         ["assessment-no-followup", "status-stale"])
+        self.assertEqual(res.primary.id, "assessment-no-followup")
+        self.assertEqual(res.days, 10)
+        self.assertIn("request an interview", res.next_action)
+
+    def test_rejected_is_never_stuck(self):
+        self.assertEqual(rule_ids(one_app(status=REJECTED, when=self.days_ago(100))), [])
+
+    def test_offer_sent_can_be_stuck_with_note(self):
+        res = evaluate(one_app(status=OFFER_SENT, when=self.days_ago(12)), CTX)
+        self.assertEqual(res.primary.id, "status-stale")
+        self.assertIn("Offer Accepted", res.matches[0][1].note)
+
+    def test_missing_date_still_listed_with_unknown_days(self):
+        res = evaluate(one_app(status=INTERVIEW_REQUESTED, when=None), CTX)
+        self.assertEqual([r.id for r, _ in res.matches],
+                         ["interview-not-started", "status-stale"])
+        self.assertIsNone(res.days)
+        self.assertTrue(all(m.note for _, m in res.matches))
+
+    def test_thresholds_are_configurable(self):
+        app = one_app(status=SEND_ASSESSMENT, when=self.days_ago(4))
+        self.assertEqual(rule_ids(app), [])
+        self.assertEqual(rule_ids(app, EvaluationContext(AS_OF, stale_days=3)), ["status-stale"])
+
+    def test_future_date_counts_as_zero_days(self):
+        res = evaluate(one_app(status=ASSESSMENT_COMPLETED, when=date(2026, 12, 5)), CTX)
+        self.assertIsNone(res)
+
+    def test_sort_unknown_first_then_longest(self):
+        apps, _ = build_applications([
+            rec(2, name="A A", status=SEND_ASSESSMENT, when=self.days_ago(9)),
+            rec(3, name="B B", status=SEND_ASSESSMENT, when=None),
+            rec(4, name="C C", status=SEND_ASSESSMENT, when=self.days_ago(20)),
+        ])
+        self.assertEqual([r.app.name for r in find_stuck(apps, CTX)], ["B B", "C C", "A A"])
+
+    def test_new_rule_can_be_plugged_in(self):
+        """The design point: a new definition of "stuck" is one function."""
+        extra = StuckRule(
+            id="vip", code="d", label="VIP", description="test", color="#fff",
+            text_color="#000", priority=5,
+            check=lambda app, ctx: Match() if app.name == "Ann Doe" else None,
+            action=lambda app: "Call them today.",
+        )
+        app = one_app(status=SEND_ASSESSMENT, when=self.days_ago(10))
+        res = evaluate(app, CTX, rules=[*rules_mod.RULES, extra])
+        self.assertEqual([r.id for r, _ in res.matches], ["vip", "status-stale"])
+        self.assertEqual(res.next_action, "Call them today.")
+
+    def test_duplicate_rule_id_rejected(self):
+        with self.assertRaises(ValueError):
+            rules_mod.stuck_rule(id="status-stale", code="z", label="", description="",
+                                 color="", text_color="", priority=1)(lambda a, c: None)
+
+
+# --------------------------------------------------------------------------
+# report + render
+# --------------------------------------------------------------------------
+
+
+class ReportTests(unittest.TestCase):
+    def test_unassigned_summary_detects_fully_unassigned_job(self):
+        apps, _ = build_applications([
+            rec(2, name="A A", job="Electrician", manager=None),
+            rec(3, name="B B", job="Electrician", manager=None),
+            rec(4, name="C C", job="Plumber", manager=None),
+            rec(5, name="D D", job="Plumber", manager="Owen Price"),
+        ])
+        s = summarize_unassigned(apps, [])
+        self.assertEqual(s.fully_unassigned_jobs, [("Electrician", 2)])
+        self.assertEqual((s.other_unassigned, s.total_unassigned), (1, 3))
+
+    def test_no_managers_at_all_still_produces_a_report(self):
+        apps, issues = build_applications([rec(2, manager=None, status=SEND_ASSESSMENT,
+                                               when=date(2026, 11, 1))])
+        reports = build_reports(apps, issues, find_stuck(apps, CTX), CTX, "x.csv")
+        self.assertEqual(len(reports), 1)
+        self.assertEqual(len(reports[0].results), 1)
+
+    def test_filename(self):
+        self.assertEqual(report_filename("Leah Varga"), "stuck_candidates_leah_varga.html")
+        self.assertEqual(report_filename("O'Brien, Pat"), "stuck_candidates_o_brien_pat.html")
+
+    def test_html_escapes_source_values(self):
+        apps, issues = build_applications([rec(2, name="<script>x</script>",
+                                               status=SEND_ASSESSMENT, when=date(2026, 11, 1),
+                                               manager="Leah Varga")])
+        report = build_reports(apps, issues, find_stuck(apps, CTX), CTX, "a.csv")[0]
+        html = render_report(report)
+        self.assertNotIn("<script>x</script>", html)
+        self.assertIn("&lt;script&gt;", html)
+
+    def test_empty_report_renders(self):
+        apps, issues = build_applications([rec(2, status=REJECTED, when=date(2026, 11, 1))])
+        report = build_reports(apps, issues, [], CTX, "a.csv")[0]
+        self.assertIn("No stuck candidates", render_report(report))
+
+
+# --------------------------------------------------------------------------
+# End to end on the real file, as of 2026-11-30
+# --------------------------------------------------------------------------
+
+# Worked out by hand from the sample data, not taken from the program's output.
+# (name, job) -> sorted rule codes. None in the days column = unknown.
+EXPECTED_UNASSIGNED = {
+    ("Hugo Jessop", "Electrician"): ("a", "c"),
+    ("Esme Bellamy", "Electrician"): ("a", "c"),
+    ("Luca Dorsey", "Electrician"): ("c",),
+    ("Bruno Castell", "Electrician"): ("c",),
+    ("Hugo Fairbanks", "Electrician"): ("c",),
+    ("Esme Castell", "Electrician"): ("c",),  # Offer Sent, no date
+}
+EXPECTED_LEAH = {
+    ("Kira Ellwood", "Office Assistant"): ("c",),
+    ("Paz Dorsey", "Customer Service Rep"): ("b", "c"),  # no date
+    ("Nils Abara", "Office Assistant"): ("c",),
+    ("Cleo Gallo", "Office Assistant"): ("a",),
+    ("Odile Gallo", "Office Assistant"): ("a", "c"),
+    ("Paz Gallo", "Customer Service Rep"): ("c",),
+    ("Luca Jessop", "Customer Service Rep"): ("a",),
+    ("Dario Bellamy", "Customer Service Rep"): ("c",),
+    ("Cleo Bellamy", "Office Assistant"): ("c",),
+    ("Teo Dorsey", "Office Assistant"): ("c",),
+    ("Alba Gallo", "Customer Service Rep"): ("c",),
+    ("Ines Iqbal", "Office Assistant"): ("a",),
+    ("Selma Iqbal", "Office Assistant"): ("c",),
+    ("Alba Castell", "Customer Service Rep"): ("c",),
+    ("Quentin Iqbal", "Office Assistant"): ("c",),  # no date
+}
+EXPECTED_OWEN = {
+    ("Luca Dorsey", "HVAC Technician"): ("b", "c"),  # no date
+    ("Cleo Fairbanks", "HVAC Technician"): ("c",),  # no date
+    ("Hugo Dorsey", "HVAC Technician"): ("c",),
+    ("Rafa Ellwood", "Plumber"): ("c",),  # Interview Scheduled kept; late New Candidate dropped
+    ("Rafa Ellwood", "HVAC Technician"): ("a", "c"),
+    ("Kira Abara", "Plumber"): ("b", "c"),
+    ("Luca Dorsey", "Plumber"): ("b", "c"),
+    ("Paz Castell", "Plumber"): ("a",),
+}
+
+
+class EndToEndTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        records, cls.load_issues = load_records(SAMPLE_CSV)
+        cls.apps, cls.issues = build_applications(records)
+        cls.stuck = find_stuck(cls.apps, CTX)
+        cls.reports = {r.manager: r for r in build_reports(
+            cls.apps, cls.load_issues + cls.issues, cls.stuck, CTX, SAMPLE_CSV.name)}
+
+    @staticmethod
+    def as_map(results):
+        return {(r.app.name, r.app.job_title): tuple(sorted(m[0].code for m in r.matches))
+                for r in results}
+
+    def test_application_count(self):
+        # 47 rows - 1 exact duplicate - 2 bad "New Candidate" rows = 44
+        self.assertEqual(len(self.apps), 44)
+        self.assertEqual(self.load_issues, [])
+
+    def test_conflicting_duplicates_resolved(self):
+        by_key = {(a.name, a.job_title): a for a in self.apps}
+        self.assertEqual(by_key[("Rafa Ellwood", "Plumber")].status, INTERVIEW_SCHEDULED)
+        self.assertEqual(by_key[("Teo Holm", "HVAC Technician")].status, OFFER_SENT)
+        self.assertEqual(by_key[("Hugo Dorsey", "HVAC Technician")].source_rows, (5, 47))
+
+    def test_one_report_per_manager(self):
+        self.assertEqual(sorted(self.reports), ["Leah Varga", "Owen Price"])
+
+    def test_leah_report(self):
+        self.assertEqual(self.as_map(self.reports["Leah Varga"].results),
+                         {**EXPECTED_LEAH, **EXPECTED_UNASSIGNED})
+
+    def test_owen_report(self):
+        self.assertEqual(self.as_map(self.reports["Owen Price"].results),
+                         {**EXPECTED_OWEN, **EXPECTED_UNASSIGNED})
+
+    def test_electrician_flagged_as_fully_unassigned(self):
+        u = self.reports["Leah Varga"].unassigned
+        self.assertEqual(u.fully_unassigned_jobs, [("Electrician", 10)])
+        self.assertEqual(u.stuck_unassigned, 6)
+        for report in self.reports.values():
+            self.assertIn("Electrician applications have no hiring manager",
+                          render_report(report))
+
+    def test_issue_counts(self):
+        kinds = sorted(i.kind for i in self.issues)
+        self.assertEqual(kinds.count("duplicate-removed"), 1)
+        self.assertEqual(kinds.count("invalid-transition-dropped"), 2)
+        self.assertEqual(kinds.count("date-missing"), 5)
+
+    def test_issues_routed_to_right_manager(self):
+        leah_text = " ".join(i.message for i in self.reports["Leah Varga"].issues)
+        self.assertNotIn("Teo Holm", leah_text)  # Owen's candidate
+        owen_text = " ".join(i.message for i in self.reports["Owen Price"].issues)
+        self.assertIn("Teo Holm", owen_text)
+
+    def test_specific_days(self):
+        days = {(r.app.name, r.app.job_title): r.days for r in self.stuck}
+        self.assertEqual(days[("Kira Ellwood", "Office Assistant")], 20)
+        self.assertEqual(days[("Esme Bellamy", "Electrician")], 8)
+        self.assertIsNone(days[("Cleo Fairbanks", "HVAC Technician")])
+
+    def test_cli_writes_both_files(self):
+        with tempfile.TemporaryDirectory() as out, redirect_stdout(io.StringIO()):
+            self.assertEqual(main([str(SAMPLE_CSV), "--as-of", "2026-11-30", "--out-dir", out]), 0)
+            names = sorted(p.name for p in Path(out).iterdir())
+        self.assertEqual(names, ["stuck_candidates_leah_varga.html",
+                                 "stuck_candidates_owen_price.html"])
+
+
+if __name__ == "__main__":
+    unittest.main()
