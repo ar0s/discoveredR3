@@ -349,14 +349,14 @@ class StdoutTests(unittest.TestCase):
 
         big = write_raw(HEADER_LINE + b"\n" + b"\n".join(
             ROW.replace(b"Al Bo", f"P{i} Q".encode()) for i in range(20_000)) + b"\n")
-        proc = subprocess.Popen([sys.executable, "-m", "stuck_report", str(big), "--as-of",
+        with subprocess.Popen([sys.executable, "-m", "stuck_report", str(big), "--as-of",
                                  "2026-11-30", "--hiring-managers", "Leah Varga", "--stdout"],
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=ROOT)
-        proc.stdout.read(100)
-        proc.stdout.close()                      # reader stops early, like `| head`
-        err = proc.stderr.read()
-        self.assertEqual(proc.wait(timeout=60), 1)
-        self.assertNotIn(b"Traceback", err)
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=ROOT) as proc:
+            proc.stdout.read(100)
+            proc.stdout.close()                      # reader stops early, like `| head`
+            err = proc.stderr.read()
+            self.assertEqual(proc.wait(timeout=60), 1)
+            self.assertNotIn(b"Traceback", err)
 
 
 class StdinTests(unittest.TestCase):
