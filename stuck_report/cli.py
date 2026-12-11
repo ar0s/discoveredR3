@@ -1,4 +1,4 @@
-"""Command-line entry point: ``python -m stuck_report [options] [CSV]``."""
+"""Command-line entry point: ``python -m stuck_report [options] [CSV | -]``."""
 
 from __future__ import annotations
 
@@ -12,7 +12,15 @@ from datetime import date
 from pathlib import Path
 
 from .dedupe import Application, build_applications
-from .normalize import DataIssue, InputError, load_records, manager_key, unify_manager_names
+from .normalize import (
+    DataIssue,
+    InputError,
+    load_records,
+    manager_key,
+    source_label,
+    source_name,
+    unify_manager_names,
+)
 from .render import DEFAULT_PAGE_SIZE, render_data_quality, render_report
 from .report import (
     DATA_QUALITY_FILENAME,
@@ -71,7 +79,7 @@ def parse_args(argv=None) -> argparse.Namespace:
         prog="python -m stuck_report",
         description="Build one HTML 'stuck candidates' report per hiring manager.",
     )
-    p.add_argument("csv", nargs="?", default="applicants.csv", help="applicant CSV (default: %(default)s)")
+    p.add_argument("csv", nargs="?", default="applicants.csv", help="applicant CSV, or - to read standard input (default: %(default)s)")
     p.add_argument("--as-of", type=_iso_date, default=None,
                    help="treat this date (YYYY-MM-DD) as today (default: today's date)")
     p.add_argument("--hiring-managers", type=parse_manager_list, default=None, metavar="NAMES",
@@ -114,7 +122,8 @@ class NoApplications(Exception):
 class Outcome:
     """Everything worked out from one CSV, before anything is written."""
 
-    source: Path
+    source: str        # for messages: the path, or "standard input"
+    source_name: str   # shown on the pages: the file name, or "standard input"
     record_count: int
     apps: list[Application]
     issues: list[DataIssue]
@@ -123,7 +132,7 @@ class Outcome:
 
 
 def select_reports(reports: list[ManagerReport], wanted: list[str] | None,
-                   source: Path) -> list[ManagerReport]:
+                   source_name: str) -> list[ManagerReport]:
     """Keep the reports for ``wanted`` managers (all if ``None``).
 
     Names match ignoring case, spacing and punctuation. A name that isn't in the
@@ -137,7 +146,7 @@ def select_reports(reports: list[ManagerReport], wanted: list[str] | None,
         known = ", ".join(r.manager for r in reports) or "none"
         raise InputError(
             f"no hiring manager called {', '.join(repr(n) for n in unknown)} in "
-            f"{source.name}. Hiring managers in the file: {known}."
+            f"{source_name}. Hiring managers in the file: {known}."
         )
     keys = {manager_key(name) for name in wanted}
     return [r for r in reports if manager_key(r.manager) in keys]
@@ -147,19 +156,19 @@ def analyse(csv_path: str | Path, ctx: EvaluationContext,
             managers: list[str] | None = None) -> Outcome:
     """Read, clean, evaluate and select. Writes nothing.
 
-    Raises ``InputError`` if the file can't be used or a requested manager
-    isn't in it.
+    ``csv_path`` may be ``"-"`` for standard input. Raises ``InputError`` if the
+    input can't be used or a requested manager isn't in it.
     """
-    source = Path(csv_path)
-    records, issues = load_records(source)
+    name = source_name(csv_path)
+    records, issues = load_records(csv_path)
     records, name_issues = unify_manager_names(records)
     apps, dedupe_issues = build_applications(records)
     issues += name_issues + dedupe_issues
     stuck = find_stuck(apps, ctx)
-    reports = build_reports(apps, issues, stuck, ctx, source.name) if apps else []
+    reports = build_reports(apps, issues, stuck, ctx, name) if apps else []
     if apps:
-        reports = select_reports(reports, managers, source)
-    return Outcome(source, len(records), apps, issues, stuck, reports)
+        reports = select_reports(reports, managers, name)
+    return Outcome(source_label(csv_path), name, len(records), apps, issues, stuck, reports)
 
 
 def _summary_lines(outcome: Outcome, ctx: EvaluationContext) -> list[str]:
@@ -201,7 +210,7 @@ def run(csv_path: str | Path, ctx: EvaluationContext, out_dir: str | Path,
     out.mkdir(parents=True, exist_ok=True)
     dq_path = out / DATA_QUALITY_FILENAME
     dq_path.write_text(render_data_quality(outcome.issues, summarize_unassigned(outcome.apps, outcome.stuck),
-                                           outcome.source.name, ctx), encoding="utf-8")
+                                           outcome.source_name, ctx), encoding="utf-8")
     if not outcome.apps:
         raise NoApplications(
             f"{outcome.source}: no usable applications"

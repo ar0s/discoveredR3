@@ -19,9 +19,19 @@ python3 -m stuck_report --hiring-managers "Leah Varga" --stdout | ...  # one rep
 python3 -m unittest discover -s tests -t .           # run the tests
 ```
 
+With `-` as the source, the CSV data itself is read from standard input, so
+another program can send rows straight in, with no file:
+
+```bash
+python3 -m stuck_report - --hiring-managers "Leah Varga" --stdout <<'EOF'
+Candidate Name,Email,Job Title,Hiring Manager,Status,Status Date,Assessment Score
+Al Bo,al@example.com,Plumber,Leah Varga,Assessment Completed,2026-11-20,80
+EOF
+```
+
 | Option | Default | Meaning |
 |---|---|---|
-| `csv` | `applicants.csv` | Source file |
+| `csv` | `applicants.csv` | Source CSV file, or `-` to read the CSV data from standard input (use `./-` for a file named `-`) |
 | `--as-of YYYY-MM-DD` | today | Date to count days stuck from |
 | `--hiring-managers NAMES` | all | Only these managers, comma-separated. Case and spacing are ignored. An unknown name is an error that lists the valid ones |
 | `--out-dir` | `output` | Where the pages are written |

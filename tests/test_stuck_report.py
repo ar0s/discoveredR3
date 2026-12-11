@@ -25,6 +25,7 @@ from stuck_report.normalize import (
     SEND_ASSESSMENT,
     Record,
     InputError,
+    is_stdin,
     load_records,
     normalize_status,
     unify_manager_names,
@@ -356,6 +357,101 @@ class StdoutTests(unittest.TestCase):
         err = proc.stderr.read()
         self.assertEqual(proc.wait(timeout=60), 1)
         self.assertNotIn(b"Traceback", err)
+
+
+class StdinTests(unittest.TestCase):
+    """``-`` as the CSV path reads standard input."""
+
+    def run_with_stdin(self, data, *args, stdin=None):
+        """Run main() with ``data`` (bytes) on stdin. Returns (code, stdout, stderr)."""
+        from contextlib import redirect_stderr
+        from unittest import mock
+        if stdin is None:
+            stdin = io.TextIOWrapper(io.BytesIO(data), encoding="utf-8")
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, "stdin", stdin), redirect_stdout(out), redirect_stderr(err):
+            code = main(["-", "--as-of", "2026-11-30", *args])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_same_report_as_from_the_file(self):
+        code, out, err = self.run_with_stdin(SAMPLE_CSV.read_bytes(),
+                                             "--hiring-managers", "Leah Varga", "--stdout")
+        self.assertEqual(code, 0)
+        self.assertEqual(out.count("<tr data-i="), 24)
+        self.assertIn("from standard input", out)
+        self.assertIn("Leah Varga: 24 stuck", err)
+
+    def test_writes_files_and_names_the_source(self):
+        out_dir = Path(tempfile.mkdtemp())
+        code, _, _ = self.run_with_stdin(SAMPLE_CSV.read_bytes(), "--out-dir", str(out_dir))
+        self.assertEqual(code, 0)
+        self.assertEqual(len(list(out_dir.iterdir())), 3)
+        self.assertIn("For the office manager · standard input",
+                      (out_dir / "data_quality_notes.html").read_text(encoding="utf-8"))
+
+    def test_bytes_are_decoded_like_a_file(self):
+        """Raw bytes are read, so a Windows-1252 export is detected and noted."""
+        data = HEADER_LINE + b"\n" + ROW.replace(b"Al Bo", b"Jos\xe9 Pe\xf1a") + b"\n"
+        code, out, _ = self.run_with_stdin(data, "--hiring-managers", "Leah Varga", "--stdout")
+        self.assertEqual(code, 0)
+        self.assertIn("José Peña", out)
+        with mock_stdin(data):
+            _, issues = load_records("-")
+        self.assertEqual([i.kind for i in issues], ["encoding"])
+        self.assertIn("standard input is not UTF-8", issues[0].message)
+
+    def test_text_stream_without_buffer(self):
+        code, out, _ = self.run_with_stdin(None, "--hiring-managers", "Leah Varga", "--stdout",
+                                           stdin=io.StringIO(SAMPLE_CSV.read_text(encoding="utf-8")))
+        self.assertEqual((code, out.count("<tr data-i=")), (0, 24))
+
+    def test_bad_input_on_stdin(self):
+        cases = [
+            (b"", "standard input is empty"),
+            (b"a,b\n1,2\n", "standard input is missing column(s)"),
+            (HEADER_LINE + b"\n" + ROW + b"\n", "no hiring manager called 'X' in standard input"),
+        ]
+        for data, message in cases:
+            code, out, err = self.run_with_stdin(data, "--hiring-managers", "X", "--stdout")
+            self.assertEqual((code, out), (2, ""), message)
+            self.assertIn(message, err)
+            self.assertNotIn("Traceback", err)
+
+    def test_closed_stdin(self):
+        code, _, err = self.run_with_stdin(None, "--stdout", "--hiring-managers", "Leah Varga",
+                                           stdin=_ClosedStdin())
+        self.assertEqual(code, 2)
+        self.assertIn("error: standard input", err)
+
+    def test_only_the_string_dash_means_stdin(self):
+        self.assertTrue(is_stdin("-"))
+        for other in (Path("-"), "./-", "--", "-.csv"):
+            self.assertFalse(is_stdin(other), other)
+        folder = Path(tempfile.mkdtemp())
+        (folder / "-").write_bytes(HEADER_LINE + b"\n" + ROW + b"\n")
+        records, _ = load_records(str(folder / "-"))   # a file really called "-"
+        self.assertEqual(len(records), 1)
+
+    def test_real_pipe(self):
+        import subprocess
+        cmd = [sys.executable, "-m", "stuck_report", "-", "--as-of", "2026-11-30",
+               "--hiring-managers", "Owen Price", "--stdout"]
+        done = subprocess.run(cmd, input=SAMPLE_CSV.read_bytes(), capture_output=True,
+                              cwd=ROOT, timeout=60)
+        self.assertEqual(done.returncode, 0)
+        self.assertEqual(done.stdout.count(b"<tr data-i="), 15)
+        self.assertIn(b"Owen Price: 15 stuck", done.stderr)
+
+
+class _ClosedStdin(io.StringIO):
+    def __init__(self):
+        super().__init__()
+        self.close()
+
+
+def mock_stdin(data: bytes):
+    from unittest import mock
+    return mock.patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(data), encoding="utf-8"))
 
 
 class ScaleTests(unittest.TestCase):

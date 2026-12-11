@@ -15,6 +15,7 @@ from __future__ import annotations
 import csv
 import io
 import re
+import sys
 from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from datetime import date, datetime
@@ -191,22 +192,55 @@ def _header_key(text: str | None) -> str:
     return clean(text).casefold()
 
 
-def _read_text(path: Path) -> tuple[str, DataIssue | None]:
-    """Read the file as UTF-8, falling back to Windows-1252 (common for Excel exports)."""
+#: Give this as the CSV path to read standard input instead of a file.
+STDIN = "-"
+
+
+def is_stdin(path: str | Path) -> bool:
+    """True only for the string ``"-"``. A file really called ``-`` can be given as ``./-``."""
+    return isinstance(path, str) and path == STDIN
+
+
+def source_label(path: str | Path) -> str:
+    """How messages refer to the input: its path, or "standard input"."""
+    return "standard input" if is_stdin(path) else str(path)
+
+
+def source_name(path: str | Path) -> str:
+    """The short name shown on the pages: the file name, or "standard input"."""
+    return "standard input" if is_stdin(path) else Path(path).name
+
+
+def _read_bytes(path: str | Path) -> bytes:
+    if is_stdin(path):
+        stream = sys.stdin
+        if stream is None:
+            raise InputError("standard input isn't available.")
+        try:
+            buffer = getattr(stream, "buffer", None)  # raw bytes, so the encoding check below works
+            return buffer.read() if buffer is not None else stream.read().encode("utf-8")
+        except (OSError, ValueError) as exc:  # ValueError: stdin was closed
+            raise InputError(f"standard input can't be read ({getattr(exc, 'strerror', None) or exc}).") from None
+    path = Path(path)
     try:
-        data = path.read_bytes()
+        return path.read_bytes()
     except FileNotFoundError:
         raise InputError(f"{path}: file not found.") from None
     except IsADirectoryError:
         raise InputError(f"{path}: is a folder, not a CSV file.") from None
     except OSError as exc:
         raise InputError(f"{path}: can't be read ({exc.strerror or exc}).") from None
+
+
+def _read_text(path: str | Path) -> tuple[str, DataIssue | None]:
+    """Read the input as UTF-8, falling back to Windows-1252 (common for Excel exports)."""
+    data = _read_bytes(path)
     try:
         return data.decode("utf-8-sig"), None
     except UnicodeDecodeError:
         return data.decode("cp1252", errors="replace"), DataIssue(
             "encoding",
-            f"{path.name} is not UTF-8, so it was read as Windows-1252 (Excel's usual "
+            f"{source_name(path)} is not UTF-8, so it was read as Windows-1252 (Excel's usual "
             f"encoding). Check accented names; if any look wrong, re-save the file as "
             f"\"CSV UTF-8\".",
             is_global=True,
@@ -216,28 +250,29 @@ def _read_text(path: Path) -> tuple[str, DataIssue | None]:
 def load_records(path: str | Path) -> tuple[list[Record], list[DataIssue]]:
     """Read and normalize the CSV. Rows that cannot be used become issues.
 
-    Raises ``InputError`` if the file as a whole can't be used.
+    ``path`` may be ``"-"`` to read standard input. Raises ``InputError`` if the
+    input as a whole can't be used.
     """
-    path = Path(path)
+    label = source_label(path)
     text, encoding_issue = _read_text(path)
     records: list[Record] = []
     issues: list[DataIssue] = [encoding_issue] if encoding_issue else []
 
     if not text.strip():
-        raise InputError(f"{path}: the file is empty.")
+        raise InputError(f"{label} is empty.")
 
     reader = csv.reader(io.StringIO(text, newline=""))
     prev_end = 0  # last line of the previous record
     try:
         header = next((row for row in reader if any(cell.strip() for cell in row)), None)
         if header is None:
-            raise InputError(f"{path}: the file has no header row.")
+            raise InputError(f"{label} has no header row.")
         positions = {_header_key(h): i for i, h in reversed(list(enumerate(header)))}
         missing = [c for c in COLUMNS if _header_key(c) not in positions]
         if missing:
             found = ", ".join(repr(clean(h)) for h in header if clean(h)) or "none"
             raise InputError(
-                f"{path}: missing column(s) {', '.join(missing)}. "
+                f"{label} is missing column(s) {', '.join(missing)}. "
                 f"Columns found: {found}."
             )
         index = {field: positions[_header_key(col)] for col, field in COLUMNS.items()}
@@ -254,7 +289,7 @@ def load_records(path: str | Path) -> tuple[list[Record], list[DataIssue]]:
                 (records if isinstance(item, Record) else issues).append(item)
     except csv.Error as exc:
         raise InputError(
-            f"{path}: the file isn't valid CSV ({exc}). This is usually an unmatched "
+            f"{label} isn't valid CSV ({exc}). This is usually an unmatched "
             f"quote mark; check line {prev_end + 1}."
         ) from None
 
